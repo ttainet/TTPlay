@@ -26,6 +26,7 @@ import '../../widgets/focusable_list_tile.dart';
 import '../storage/mount_form_widgets.dart';
 import '../storage/mounts_screen.dart';
 import '../storage/quark_account_details.dart';
+import '../storage/quark_device_limit_dialog.dart';
 import '../storage/quark_mode_picker.dart';
 import '../storage/quark_qr_login_dialog.dart';
 import '../storage/storage_folder_picker.dart';
@@ -88,6 +89,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
   bool _loadingInitial = false;
   bool _saving = false;
   String? _error;
+  String? _deviceLimitDetail;
 
   bool get _editing => widget.existingSource != null;
 
@@ -116,6 +118,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
     setState(() {
       _loadingInitial = true;
       _error = null;
+      _deviceLimitDetail = null;
     });
     try {
       final cred = await widget.repo.fetchCredential(existing.id);
@@ -268,29 +271,45 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
         _nameCtrl.text = '夸克网盘';
       }
       _error = null;
+      _deviceLimitDetail = null;
     });
   }
 
   Future<void> _pickFolder(String kind) async {
     if (kind == 'quark' && _cookieCtrl.text.trim().isEmpty) {
-      setState(() => _error = t.storage.quarkFolderNeedsLogin);
+      setState(() {
+        _error = t.storage.quarkFolderNeedsLogin;
+        _deviceLimitDetail = null;
+      });
       return;
     }
     if (kind == 'webdav' && _baseUrlCtrl.text.trim().isEmpty) {
-      setState(() => _error = '请先填写 WebDAV 地址');
+      setState(() {
+        _error = '请先填写 WebDAV 地址';
+        _deviceLimitDetail = null;
+      });
       return;
     }
     if (kind == 'smb' && _hostCtrl.text.trim().isEmpty) {
-      setState(() => _error = '请先填写主机地址与共享名');
+      setState(() {
+        _error = '请先填写主机地址与共享名';
+        _deviceLimitDetail = null;
+      });
       return;
     }
 
-    setState(() => _error = null);
+    setState(() {
+      _error = null;
+      _deviceLimitDetail = null;
+    });
     late final StorageDriver driver;
     try {
       driver = _buildDraftDriver(kind);
     } on StorageException catch (e) {
-      setState(() => _error = e.message);
+      setState(() {
+        _error = e.message;
+        _deviceLimitDetail = null;
+      });
       return;
     }
 
@@ -344,9 +363,11 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
     setState(() {
       _saving = true;
       _error = null;
+      _deviceLimitDetail = null;
     });
 
     final route = ModalRoute.of(context)!;
+    String? deviceLimitDetail;
     try {
       final result = _editing ? await _saveExisting(widget.existingSource!) : await _createNew(kind);
       if (!mounted) return;
@@ -355,16 +376,35 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
       } else if (route.isActive) {
         route.navigator!.removeRoute(route, result);
       }
+    } on QuarkDeviceLimitException catch (e) {
+      deviceLimitDetail = e.rawDetail;
+      if (mounted) {
+        setState(() {
+          _error = e.message;
+          _deviceLimitDetail = e.rawDetail;
+        });
+      }
     } on CloudApiException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } on StorageException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      if (QuarkStorageDriver.isDeviceLimitError(e)) {
+        deviceLimitDetail = e.message;
+      }
+      if (mounted) {
+        setState(() {
+          _error = e.message;
+          _deviceLimitDetail = deviceLimitDetail;
+        });
+      }
     } on FormatException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+    if (mounted && deviceLimitDetail != null) {
+      await showQuarkDeviceLimitDialog(context, rawDetail: deviceLimitDetail);
     }
   }
 
@@ -666,6 +706,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
   void _changeType() => setState(() {
     _kind = null;
     _error = null;
+    _deviceLimitDetail = null;
   });
 
   @override
@@ -789,6 +830,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
             onTap: () => setState(() {
               _kind = item.kind;
               _error = null;
+              _deviceLimitDetail = null;
               _selectedDirs.clear();
             }),
           ),
@@ -798,7 +840,6 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
   }
 
   Widget _buildForm(BuildContext context, String kind) {
-    final theme = Theme.of(context);
     final isScannable = kind == 'quark' || kind == 'webdav' || kind == 'smb';
     return Form(
       key: _formKey,
@@ -806,13 +847,12 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
         padding: const EdgeInsets.all(16),
         children: [
           if (_error != null) ...[
-            Material(
-              color: theme.colorScheme.errorContainer,
-              borderRadius: BorderRadius.circular(12),
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(_error!, style: TextStyle(color: theme.colorScheme.onErrorContainer)),
-              ),
+            MountErrorBanner(
+              message: _error!,
+              actionLabel: _deviceLimitDetail != null ? '查看原因' : null,
+              onAction: _deviceLimitDetail != null
+                  ? () => unawaited(showQuarkDeviceLimitDialog(context, rawDetail: _deviceLimitDetail))
+                  : null,
             ),
             const SizedBox(height: _fieldGap),
           ],
@@ -951,6 +991,8 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
             : (mode) => setState(() {
                 _quarkMode = mode;
                 _cookieCtrl.clear();
+                _error = null;
+                _deviceLimitDetail = null;
               }),
       ),
       const SizedBox(height: _fieldGap),

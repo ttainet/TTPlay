@@ -33,6 +33,7 @@ import 'mount_form_widgets.dart';
 import 'mounts_screen.dart';
 import 'oauth_drive_form.dart';
 import 'quark_account_details.dart';
+import 'quark_device_limit_dialog.dart';
 import 'quark_mode_picker.dart';
 import 'quark_qr_login_dialog.dart';
 import 'storage_folder_picker.dart';
@@ -89,6 +90,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
 
   bool _saving = false;
   String? _error;
+  String? _deviceLimitDetail;
 
   final _firstFocus = FocusNode(debugLabel: 'mount-form-first');
 
@@ -168,6 +170,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
     setState(() {
       _kind = kind;
       _error = null;
+      _deviceLimitDetail = null;
       if (kind == StorageKind.quark) {
         // Default to FN OAuth on both Desktop and Mobile; Desktop can switch to PC QR login.
         _quarkFn = true;
@@ -364,9 +367,11 @@ class _MountEditScreenState extends State<MountEditScreen> {
     setState(() {
       _saving = true;
       _error = null;
+      _deviceLimitDetail = null;
     });
 
     String? error;
+    String? deviceLimitDetail;
     try {
       final mount = _buildMount(kind);
       final duplicate = await manager.registry.findDuplicate(mount, ignoreId: widget.mount?.id);
@@ -393,8 +398,14 @@ class _MountEditScreenState extends State<MountEditScreen> {
           unawaited(binder.syncCloudProjection().catchError((Object _) => null));
         }
       }
+    } on QuarkDeviceLimitException catch (e) {
+      error = e.message;
+      deviceLimitDetail = e.rawDetail;
     } on StorageException catch (e) {
       error = e.message;
+      if (QuarkStorageDriver.isDeviceLimitError(e)) {
+        deviceLimitDetail = e.message;
+      }
     } catch (e) {
       error = formatDriveUiError(e);
     }
@@ -406,6 +417,26 @@ class _MountEditScreenState extends State<MountEditScreen> {
       setState(() {
         _saving = false;
         _error = error;
+        _deviceLimitDetail = deviceLimitDetail;
+      });
+      if (deviceLimitDetail != null) {
+        await _showQuarkDeviceLimitDialog(rawDetail: deviceLimitDetail);
+      }
+    }
+  }
+
+  Future<void> _showQuarkDeviceLimitDialog({String? rawDetail}) async {
+    final allowSwitchToFn = !_editing && _kind == StorageKind.quark && !_quarkFn;
+    final switchToFn = await showQuarkDeviceLimitDialog(
+      context,
+      rawDetail: rawDetail ?? _deviceLimitDetail,
+      allowSwitchToFn: allowSwitchToFn,
+    );
+    if (switchToFn && mounted && allowSwitchToFn) {
+      setState(() {
+        _quarkFn = true;
+        _error = null;
+        _deviceLimitDetail = null;
       });
     }
   }
@@ -532,6 +563,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
       _verifiedCookie = cookie;
       _verifiedUid = scannedUid;
       _error = null;
+      _deviceLimitDetail = null;
     });
   }
 
@@ -585,6 +617,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
         }
         _includePaths.text = _selectedDirs.join('\n');
         _error = null;
+        _deviceLimitDetail = null;
       });
     } finally {
       await driver.close();
@@ -769,12 +802,20 @@ class _MountEditScreenState extends State<MountEditScreen> {
             QuarkModePicker(
               mode: _quarkMode,
               fnSelected: _quarkFn,
-              onSelectFn: _editing || _saving ? null : () => setState(() => _quarkFn = true),
+              onSelectFn: _editing || _saving
+                  ? null
+                  : () => setState(() {
+                      _quarkFn = true;
+                      _error = null;
+                      _deviceLimitDetail = null;
+                    }),
               firstFocus: _firstFocus,
               onChanged: _saving || (_editing && _quarkFn)
                   ? null
                   : (mode) => setState(() {
                       _quarkFn = false;
+                      _error = null;
+                      _deviceLimitDetail = null;
                       if (_quarkMode != mode) {
                         _quarkMode = mode;
                         _cookie.clear();
@@ -1142,6 +1183,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
     _kind = null;
     _quarkFn = false;
     _error = null;
+    _deviceLimitDetail = null;
   });
 
   Widget _form(StorageKind kind) {
@@ -1254,6 +1296,10 @@ class _MountEditScreenState extends State<MountEditScreen> {
                 saving: effectiveSaving,
                 enabled: effectiveEnabled,
                 error: effectiveError,
+                errorActionLabel: !isOAuthQuark && _deviceLimitDetail != null ? '查看原因' : null,
+                onErrorAction: !isOAuthQuark && _deviceLimitDetail != null
+                    ? () => unawaited(_showQuarkDeviceLimitDialog())
+                    : null,
                 onPressed: _save,
               ),
       ),

@@ -94,28 +94,45 @@ class MountSectionTitle extends StatelessWidget {
 
 /// Inline rounded error banner used across mount forms and auth dialogs.
 class MountErrorBanner extends StatelessWidget {
-  const MountErrorBanner({super.key, required this.message});
+  const MountErrorBanner({super.key, required this.message, this.actionLabel, this.onAction});
 
   final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final hasAction = actionLabel != null && actionLabel!.isNotEmpty && onAction != null;
     return DecoratedBox(
       decoration: BoxDecoration(color: scheme.errorContainer, borderRadius: BorderRadius.circular(12)),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: AppIcon(Symbols.error_rounded, size: 18, color: scheme.onErrorContainer),
-            ),
+            AppIcon(Symbols.error_rounded, size: 18, color: scheme.onErrorContainer),
             const SizedBox(width: 10),
             Expanded(
               child: Text(message, style: TextStyle(color: scheme.onErrorContainer)),
             ),
+            if (hasAction) ...[
+              const SizedBox(width: 8),
+              FocusableButton(
+                onPressed: onAction,
+                child: TextButton(
+                  onPressed: onAction,
+                  style: TextButton.styleFrom(
+                    foregroundColor: scheme.onErrorContainer,
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(actionLabel!),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -132,6 +149,8 @@ class MountBottomActionBar extends StatelessWidget {
     this.label,
     this.savingLabel,
     this.error,
+    this.errorActionLabel,
+    this.onErrorAction,
     this.enabled = true,
   });
 
@@ -141,6 +160,8 @@ class MountBottomActionBar extends StatelessWidget {
   final String? label;
   final String? savingLabel;
   final String? error;
+  final String? errorActionLabel;
+  final VoidCallback? onErrorAction;
 
   @override
   Widget build(BuildContext context) {
@@ -159,7 +180,7 @@ class MountBottomActionBar extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (error != null && error!.isNotEmpty) ...[
-                  MountErrorBanner(message: error!),
+                  MountErrorBanner(message: error!, actionLabel: errorActionLabel, onAction: onErrorAction),
                   const SizedBox(height: 12),
                 ],
                 FocusableButton(

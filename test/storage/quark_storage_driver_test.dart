@@ -21,6 +21,7 @@ class _FakeQuark {
   bool addMalformedSetCookie = false;
   bool requireLogin = false;
   bool failFileRequests = false;
+  bool deviceLimitOnFileRequests = false;
   Map<String, Object?> member = {
     'member_type': 'SUPER_VIP',
     'use_capacity': 0,
@@ -85,6 +86,11 @@ class _FakeQuark {
     if (requireLogin) {
       response.statusCode = HttpStatus.unauthorized;
       response.write(jsonEncode({'status': 401, 'code': 31001, 'message': 'require login [guest]'}));
+      return response.close();
+    }
+    if (deviceLimitOnFileRequests && path.endsWith('/file/sort')) {
+      response.statusCode = HttpStatus.badRequest;
+      response.write(jsonEncode({'status': 400, 'code': 32009, 'message': 'device limit [{0}]'}));
       return response.close();
     }
     if (failFileRequests && (path.endsWith('/file/search') || path.endsWith('/file/sort'))) {
@@ -173,6 +179,26 @@ void main() {
     }
   });
 
+  test('maps Quark PC device limit error (code 32009) to QuarkDeviceLimitException', () async {
+    fake.deviceLimitOnFileRequests = true;
+    await expectLater(
+      driver.list('/'),
+      throwsA(
+        allOf(
+          isA<QuarkDeviceLimitException>()
+              .having((e) => e.message, 'message', QuarkDeviceLimitException.defaultMessage)
+              .having(
+                (e) => e.rawDetail,
+                'rawDetail',
+                'Quark: device limit [{0}] [/file/sort, page 1, HTTP 400, code 32009]',
+              ),
+          isA<StorageException>(),
+          predicate<Object>((e) => QuarkStorageDriver.isDeviceLimitError(e)),
+        ),
+      ),
+    );
+  });
+
   test('download options are hardcoded by membership tier', () {
     final standard = QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'VIP'));
     final superVip = QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'SUPER_VIP'));
@@ -181,6 +207,7 @@ void main() {
     expect(QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'FREE')), QuarkDownloadTier.standard);
     expect(QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'SVIP')), QuarkDownloadTier.superVip);
     expect(QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'Z_VIP')), QuarkDownloadTier.superVip);
+    expect(QuarkDownloadTier.forAccount(const QuarkAccountInfo(memberType: 'EXP_SVIP')), QuarkDownloadTier.superVip);
     expect(standard.options.effectiveConnections, 4);
     expect(standard.options.effectiveChunkSize, 2 * BulkReadOptions.bytesPerMiB);
     expect(superVip.options.effectiveConnections, 8);

@@ -45,9 +45,20 @@ class QuarkAccountInfo {
   bool get supportsMultiConnectionPlayback => isMultiConnectionMemberType(memberType);
 
   static bool isMultiConnectionMemberType(String? memberType) => switch (memberType?.trim().toUpperCase()) {
-    'SUPER_VIP' || 'SVIP' || 'Z_VIP' => true,
+    'SUPER_VIP' || 'SVIP' || 'Z_VIP' || 'EXP_SVIP' => true,
     _ => false,
   };
+}
+
+/// Thrown when Quark rejects a desktop (`PC`) API request because the account
+/// has reached its PC-client device limit (error code `32009`).
+class QuarkDeviceLimitException extends StorageException {
+  const QuarkDeviceLimitException({required this.rawDetail, String? message})
+    : super(StorageErrorKind.other, message ?? defaultMessage);
+
+  static const String defaultMessage = '夸克 PC 客户端设备数已达上限（code 32009），请清理旧设备或改用「飞牛 FN 授权」登录';
+
+  final String rawDetail;
 }
 
 enum QuarkDownloadTier {
@@ -156,8 +167,26 @@ class QuarkStorageDriver
   }
 
   static const String defaultRootFolderId = '0';
+  static const int deviceLimitErrorCode = 32009;
   static const Duration defaultRequestInterval = Duration(milliseconds: 1000);
   static const int minRequestIntervalMs = 200;
+
+  static bool isDeviceLimitResponse(Object? code, String message) {
+    if (code is num && code.toInt() == deviceLimitErrorCode) return true;
+    return message.toLowerCase().contains('device limit');
+  }
+
+  static bool isDeviceLimitError(Object? error) {
+    if (error is QuarkDeviceLimitException) return true;
+    final text = switch (error) {
+      StorageException(:final message) => message,
+      final String s => s,
+      _ => null,
+    };
+    if (text == null) return false;
+    final lower = text.toLowerCase();
+    return lower.contains('code $deviceLimitErrorCode') || lower.contains('device limit');
+  }
 
   static const int _pageSize = 100;
   static const int searchPageSize = 100;
@@ -746,6 +775,9 @@ class QuarkStorageDriver
         final operation = query['_fetch_full_path'] == '1' ? '$path (folder ancestry)' : path;
         final context = [operation, if (page != null) 'page $page', 'HTTP $status', if (code is num) 'code $code'];
         detail = '$detail [${context.join(', ')}]';
+      }
+      if (isDeviceLimitResponse(code, message)) {
+        throw QuarkDeviceLimitException(rawDetail: detail);
       }
       throw StorageException(_errorKind(status, apiStatus, message), detail);
     });

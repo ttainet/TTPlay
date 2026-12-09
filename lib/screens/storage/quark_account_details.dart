@@ -101,11 +101,11 @@ class QuarkAccountDetails extends StatelessWidget {
     final tier = switch (memberType) {
       'NORMAL' => t.storage.quarkMemberNormal,
       'VIP' => t.storage.quarkMemberVip,
-      'SUPER_VIP' || 'SVIP' || 'Z_VIP' => t.storage.quarkMemberSuperVip,
+      'SUPER_VIP' || 'SVIP' || 'Z_VIP' || 'EXP_SVIP' => t.storage.quarkMemberSuperVip,
       final other => other,
     };
     final isVip = switch (memberType) {
-      'VIP' || 'SUPER_VIP' || 'SVIP' || 'MINI_VIP' || 'Z_VIP' => true,
+      'VIP' || 'SUPER_VIP' || 'SVIP' || 'MINI_VIP' || 'Z_VIP' || 'EXP_SVIP' => true,
       _ => false,
     };
     final vipColor = theme.brightness == Brightness.dark ? const Color(0xFFF3C875) : const Color(0xFF815300);
@@ -246,7 +246,7 @@ class DriveAccountDetails extends StatelessWidget {
     return switch (raw) {
       'NORMAL' => t.storage.quarkMemberNormal,
       'VIP' => isQuark ? t.storage.quarkMemberVip : '会员',
-      'SUPER_VIP' || 'SVIP' || 'Z_VIP' => isQuark ? t.storage.quarkMemberSuperVip : '超级会员',
+      'SUPER_VIP' || 'SVIP' || 'Z_VIP' || 'EXP_SVIP' => isQuark ? t.storage.quarkMemberSuperVip : '超级会员',
       _ => raw,
     };
   }

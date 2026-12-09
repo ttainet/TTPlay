@@ -1,12 +1,16 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
 
 import '../../i18n/strings.g.dart';
+import '../../storage/drivers/quark_storage_driver.dart';
 import '../../storage/storage_driver.dart';
 import '../../storage/storage_path.dart';
 import '../../focus/focusable_button.dart';
 import '../../widgets/app_icon.dart';
 import '../../widgets/focusable_list_tile.dart';
+import 'quark_device_limit_dialog.dart';
 
 /// Lets the user walk [driver]'s folders and pick one. Resolves with the
 /// chosen directory (the root has path `/` and may carry no id), or null when
@@ -121,13 +125,40 @@ class _FolderPickerDialogState extends State<_FolderPickerDialog> {
                     }
                     final error = snapshot.error;
                     if (error != null) {
+                      final isDeviceLimit = QuarkStorageDriver.isDeviceLimitError(error);
                       return Center(
                         child: Padding(
                           padding: const EdgeInsets.all(16),
-                          child: Text(
-                            error is StorageException ? error.message : '$error',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: theme.colorScheme.error),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                error is StorageException ? error.message : '$error',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: theme.colorScheme.error),
+                              ),
+                              if (isDeviceLimit) ...[
+                                const SizedBox(height: 12),
+                                FocusableButton(
+                                  onPressed: () => unawaited(
+                                    showQuarkDeviceLimitDialog(
+                                      context,
+                                      rawDetail: error is QuarkDeviceLimitException ? error.rawDetail : null,
+                                    ),
+                                  ),
+                                  child: OutlinedButton.icon(
+                                    onPressed: () => unawaited(
+                                      showQuarkDeviceLimitDialog(
+                                        context,
+                                        rawDetail: error is QuarkDeviceLimitException ? error.rawDetail : null,
+                                      ),
+                                    ),
+                                    icon: const AppIcon(Symbols.info_rounded, size: 18),
+                                    label: const Text('查看原因与解决方法'),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ),
                         ),
                       );
