@@ -273,14 +273,22 @@ class _MountEditScreenState extends State<MountEditScreen> {
         );
       })(),
       StorageKind.smb => (
-        {
-          MountKeys.host: _host.text.trim(),
-          if (fallbacks.isNotEmpty) MountKeys.fallbackUrls: fallbacks,
-          MountKeys.share: _share.text.trim(),
-          MountKeys.username: _username.text.trim(),
-          MountKeys.domain: _domain.text.trim(),
-          ...filterConfig,
-        },
+        (() {
+          final address = SmbShareAddress.parse(host: _host.text, share: _share.text);
+          final smbIncludes = <String>{
+            ...includes,
+            if (address.rootPath.isNotEmpty) StoragePath.normalize(address.rootPath),
+          }.toList();
+          return {
+            MountKeys.host: address.host,
+            if (fallbacks.isNotEmpty) MountKeys.fallbackUrls: fallbacks,
+            MountKeys.share: address.share,
+            MountKeys.username: _username.text.trim(),
+            MountKeys.domain: _domain.text.trim(),
+            ...filterConfig,
+            if (smbIncludes.isNotEmpty) MountKeys.includePaths: smbIncludes,
+          };
+        })(),
         {if (_password.text.isNotEmpty) MountKeys.secretPassword: _password.text},
       ),
     };
@@ -542,12 +550,17 @@ class _MountEditScreenState extends State<MountEditScreen> {
           requestInterval: const Duration(milliseconds: 300),
         );
       case StorageKind.smb:
-        if (_host.text.trim().isEmpty || _share.text.trim().isEmpty) {
+        if (_host.text.trim().isEmpty) {
           setState(() => _error = t.storage.smbFolderNeedsServer);
           return;
         }
         final whole = _buildMount(StorageKind.smb);
-        driver = SmbStorageDriver.fromMount(whole.copyWith(config: {...whole.config, MountKeys.rootPath: ''}));
+        try {
+          driver = SmbStorageDriver.fromMount(whole);
+        } on StorageException catch (e) {
+          setState(() => _error = e.message);
+          return;
+        }
       case StorageKind.webdav:
         final whole = _buildMount(StorageKind.webdav);
         try {
@@ -721,7 +734,10 @@ class _MountEditScreenState extends State<MountEditScreen> {
                   controller: _share,
                   decoration: _decoration(t.storage.smbShare),
                   autocorrect: false,
-                  validator: _required,
+                  validator: (value) {
+                    if ((value ?? '').trim().isNotEmpty) return null;
+                    return SmbShareAddress.parse(host: _host.text).isValid ? null : _required(value);
+                  },
                 ),
               ),
             ],

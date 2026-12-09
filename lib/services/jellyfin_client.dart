@@ -15,6 +15,7 @@ import '../media/library_filter_result.dart';
 import '../media/library_genre.dart';
 import '../media/library_query.dart';
 import 'favorite_channels_repository.dart';
+import 'fnmov_playback_api.dart';
 import 'live_session_tracker.dart';
 import 'file_info_parser.dart';
 import 'library_query_translator.dart';
@@ -33,6 +34,7 @@ import '../media/media_kind.dart';
 import '../media/media_library.dart';
 import '../media/media_playlist.dart';
 import '../media/media_person.dart';
+import '../media/movie_copy_merge.dart';
 import '../media/ids.dart';
 import '../media/media_server_client.dart';
 import '../media/playback_report_metadata.dart';
@@ -332,8 +334,7 @@ class JellyfinClient
       accessToken: connection.accessToken,
     );
     final headers = {
-      'Authorization': authHeader,
-      'X-Emby-Token': connection.accessToken,
+      ...buildJellyfinAuthHeaders(authHeader: authHeader, accessToken: connection.accessToken),
       'Accept': 'application/json',
       // Jellyfin's session reporting endpoints (`/Sessions/Playing*`) reject
       // any content-type carrying a `; charset=utf-8` suffix with 415 —
@@ -500,6 +501,7 @@ class JellyfinClient
   @override
   LibraryEventChannel? createLibraryEventChannel() {
     final authorization = _http.defaultHeaders['Authorization'];
+    final legacyAuthorization = _http.defaultHeaders['X-Emby-Authorization'] ?? authorization;
     return MediaBrowserLibraryEventSocket(
       serverId: serverId,
       dialect: dialect,
@@ -508,7 +510,9 @@ class JellyfinClient
       deviceId: connection.deviceId,
       channelFactory: authorization == null
           ? null
-          : libraryEventChannelFactory(headers: {'Authorization': authorization}),
+          : libraryEventChannelFactory(
+              headers: {'Authorization': authorization, 'X-Emby-Authorization': ?legacyAuthorization},
+            ),
       registerCapabilities: dialect.requiresSessionCapabilitiesForLibraryEvents
           ? _registerSessionCapabilitiesForEvents
           : null,

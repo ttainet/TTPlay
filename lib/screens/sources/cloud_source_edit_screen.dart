@@ -230,17 +230,18 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
         );
       case 'smb':
       default:
+        final address = SmbShareAddress.parse(host: _hostCtrl.text, share: _shareCtrl.text);
         return StorageMount(
           id: widget.existingSource?.id ?? 'draft-cloud-smb',
           kind: StorageKind.smb,
           displayName: _nameCtrl.text.trim().isEmpty ? 'SMB' : _nameCtrl.text.trim(),
           config: {
-            MountKeys.host: _hostCtrl.text.trim(),
-            MountKeys.share: _shareCtrl.text.trim(),
+            MountKeys.host: address.host,
+            MountKeys.share: address.share,
             if (fallback.isNotEmpty) MountKeys.fallbackUrl: fallback,
             if (_usernameCtrl.text.trim().isNotEmpty) MountKeys.username: _usernameCtrl.text.trim(),
             if (_domainCtrl.text.trim().isNotEmpty) MountKeys.domain: _domainCtrl.text.trim(),
-            MountKeys.rootPath: StoragePath.root,
+            MountKeys.rootPath: address.rootPath.isEmpty ? StoragePath.root : StoragePath.normalize(address.rootPath),
           },
           secrets: {if (_passwordCtrl.text.isNotEmpty) MountKeys.secretPassword: _passwordCtrl.text},
         );
@@ -279,7 +280,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
       setState(() => _error = '请先填写 WebDAV 地址');
       return;
     }
-    if (kind == 'smb' && (_hostCtrl.text.trim().isEmpty || _shareCtrl.text.trim().isEmpty)) {
+    if (kind == 'smb' && _hostCtrl.text.trim().isEmpty) {
       setState(() => _error = '请先填写主机地址与共享名');
       return;
     }
@@ -565,8 +566,9 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
 
   Future<CloudSource> _createSmb() async {
     await _testDriverConnectivity('smb');
-    final host = _hostCtrl.text.trim();
-    final share = _shareCtrl.text.trim();
+    final address = SmbShareAddress.parse(host: _hostCtrl.text, share: _shareCtrl.text);
+    final host = address.host;
+    final share = address.share;
     final fallback = _fallbackUrlCtrl.text.trim();
     final user = _usernameCtrl.text.trim();
     final domain = _domainCtrl.text.trim();
@@ -578,11 +580,11 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
       credentialPayload: {
         'host': host,
         'share': share,
+        'root_path': address.rootPath.isEmpty ? StoragePath.root : StoragePath.normalize(address.rootPath),
         if (fallback.isNotEmpty) 'fallback_url': fallback,
         'username': user,
         'password': _passwordCtrl.text,
         if (domain.isNotEmpty) 'domain': domain,
-        'root_path': StoragePath.root,
         'auto_incremental_scan': _autoIncrementalScan,
         'auto_incremental_interval_minutes': _autoIncrementalIntervalMinutes,
       },
@@ -696,7 +698,7 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
             ? const Center(child: CircularProgressIndicator())
             : kind == null
             ? _buildKindPicker(context)
-                : _buildForm(context, kind),
+            : _buildForm(context, kind),
       ),
     );
 
@@ -1022,7 +1024,10 @@ class _CloudSourceEditScreenState extends State<CloudSourceEditScreen> {
       controller: _shareCtrl,
       enabled: !_saving,
       decoration: const InputDecoration(labelText: '共享名称（Share）', hintText: 'Media', border: OutlineInputBorder()),
-      validator: (v) => (v == null || v.trim().isEmpty) ? '请输入共享名称' : null,
+      validator: (v) {
+        if (v != null && v.trim().isNotEmpty) return null;
+        return SmbShareAddress.parse(host: _hostCtrl.text).isValid ? null : '请输入共享名称';
+      },
     ),
     const SizedBox(height: _fieldGap),
     TextFormField(

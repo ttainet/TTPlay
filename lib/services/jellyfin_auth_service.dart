@@ -129,7 +129,10 @@ class JellyfinConnectionAuthService {
     );
     final client = _buildHttpClient(
       baseUrl: normalised,
-      headers: {'Authorization': authHeader, 'Content-Type': 'application/json'},
+      headers: {
+        ...buildJellyfinAuthHeaders(authHeader: authHeader),
+        'Content-Type': 'application/json',
+      },
     );
     try {
       final auth = await _readAuthenticationResponse(
@@ -199,7 +202,10 @@ class JellyfinConnectionAuthService {
       deviceName: deviceName,
       deviceId: validDeviceId,
     );
-    final client = _buildHttpClient(baseUrl: normalised, headers: {'Authorization': authHeader});
+    final client = _buildHttpClient(
+      baseUrl: normalised,
+      headers: buildJellyfinAuthHeaders(authHeader: authHeader),
+    );
     try {
       // Current Jellyfin (10.7+) accepts GET; older builds required POST.
       // Try GET first, fall back on 405.
@@ -270,7 +276,10 @@ class JellyfinConnectionAuthService {
     );
     // Reuse a single client across the polling loop — opening one per tick
     // would churn TCP connections needlessly on a 5-minute window.
-    final pollClient = _buildHttpClient(baseUrl: normalised, headers: {'Authorization': authHeader});
+    final pollClient = _buildHttpClient(
+      baseUrl: normalised,
+      headers: buildJellyfinAuthHeaders(authHeader: authHeader),
+    );
     bool? approved;
     try {
       approved = await pollWithBackoff<bool>(
@@ -322,7 +331,10 @@ class JellyfinConnectionAuthService {
     // Exchange the approved secret for an access token.
     final exchangeClient = _buildHttpClient(
       baseUrl: normalised,
-      headers: {'Authorization': authHeader, 'Content-Type': 'application/json'},
+      headers: {
+        ...buildJellyfinAuthHeaders(authHeader: authHeader),
+        'Content-Type': 'application/json',
+      },
     );
     try {
       final auth = await _readAuthenticationResponse(

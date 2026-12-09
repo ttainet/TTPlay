@@ -855,6 +855,7 @@ void main() {
         request.headers['authorization'],
         'MediaBrowser Client="Plezy", Device="TestDevice", DeviceId="dev-xyz", Version="test"',
       );
+      expect(request.headers['x-emby-authorization'], request.headers['authorization']);
       expect(request.headers['content-type'], 'application/json');
     });
 
@@ -874,6 +875,34 @@ void main() {
         request.headers['authorization'],
         'MediaBrowser Client="Plezy", Device="TestDevice", DeviceId="dev-xyz", Version="test"',
       );
+      expect(request.headers['x-emby-authorization'], request.headers['authorization']);
+    });
+
+    test('FnMOV-style servers require the legacy X-Emby-Authorization header', () async {
+      final svc = _service(
+        handler: (request) {
+          if (request.url.path == '/Users/AuthenticateByName') {
+            if (request.headers['x-emby-authorization'] == null) {
+              return _status(400, {'error': 'X-Emby-Authorization is missing'});
+            }
+            return _ok({
+              'AccessToken': 'tok-new',
+              'User': {'Id': 'user-7', 'Name': 'edde'},
+            });
+          }
+          return _status(404);
+        },
+      );
+
+      final connection = await svc.authenticateByName(
+        baseUrl: 'https://fnmov.example.com:8005',
+        username: 'edde',
+        password: 'pw',
+        deviceId: 'dev-xyz',
+        serverInfo: _serverInfo,
+      );
+
+      expect(connection.accessToken, 'tok-new');
     });
 
     test('rejects an empty device ID before sending a request', () async {

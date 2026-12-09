@@ -283,6 +283,22 @@ const _detailFields =
     'ProviderIds';
 
 mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
+  /// Deduped movie rows, keyed by the library and every query parameter except
+  /// pagination. A duplicate scan needs the complete library to keep page
+  /// offsets stable after copies collapse, so the result is cached briefly
+  /// instead of refetched for every page.
+  final Map<String, ({DateTime fetchedAt, List<MediaItem> items})> _dedupedMovieLibraries = {};
+  final Map<String, List<MediaVersion>> _mergedMovieVersionsByItemId = {};
+
+  /// FnMOV binds `/Items` query keys case-sensitively and expects normal
+  /// camelCase (`userId`, `parentId`, `recursive`, …), unlike Jellyfin's
+  /// case-insensitive model binder. Null = not probed yet.
+  bool? _useLowerCaseQueryKeys;
+  final Map<String, String> _singleItemTypeFallbacks = {};
+  static const Duration _dedupedMovieLibraryTtl = Duration(minutes: 5);
+  static const int _movieCompletenessPageSize = 200;
+  static const int _movieCompletenessMaxItems = 5000;
+
   // Shared endpoints and query shapes follow the official Jellyfin SDK so
   // Jellyfin requests remain unchanged. [MediaBrowserPaths] owns the measured
   // route differences: Emby 4.9.5 requires the older user-scoped spellings,
@@ -391,7 +407,21 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
       params.remove('Recursive');
     }
 
-    final response = await _http.get(endpoint, queryParameters: params, abort: abort);
+    // FnMOV reports movie collection folders with no `CollectionType`, so a
+    // movie library may browse with `kind == null`. Treat an unrestricted
+    // query as a possible movie list; the duplicate check below is a no-op
+    // unless movie rows actually repeat an external id.
+    final movieQuery = query.kind == MediaKind.movie || (query.kind == null && query.includeKinds.isEmpty);
+    final dedupeKey = movieQuery ? _dedupedMovieKey(libraryId, params) : null;
+    if (dedupeKey != null) {
+      final cached = _dedupedMovieLibraries[dedupeKey];
+      if (cached != null && DateTime.now().difference(cached.fetchedAt) < _dedupedMovieLibraryTtl) {
+        return _moviePage(cached.items, query.offset, query.limit);
+      }
+      if (cached != null) _dedupedMovieLibraries.remove(dedupeKey);
+    }
+
+    final response = await _getItemsPage(endpoint, params, abort: abort);
     throwIfHttpError(response);
     final data = response.data;
     final items = _itemsArray(data);
@@ -403,7 +433,190 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     final total = rawTotal is int && !totalUnreliable
         ? rawTotal
         : fallbackPageTotal(offset: query.offset, itemCount: items.length, requestedSize: query.limit);
-    return LibraryPage<MediaItem>(items: _mapItems(items), totalCount: total, offset: query.offset);
+    final mapped = _mapItems(items);
+    if (!movieQuery || !hasDuplicateMovieCopies(mapped)) {
+      return LibraryPage<MediaItem>(items: mapped, totalCount: total, offset: query.offset);
+    }
+    if (total > _movieCompletenessMaxItems) {
+      // Never replace a larger library with a truncated completeness pass.
+      return LibraryPage<MediaItem>(items: mapped, totalCount: total, offset: query.offset);
+    }
+
+    // FnMOV returns one movie row per physical folder, so copies of the same
+    // movie arrive as separate ids with identical ProviderIds. A page-local
+    // collapse would shift every later server offset; fetch the complete
+    // library once, collapse it, and serve all pages from the deduped list.
+    try {
+      final completeRows = await _fetchCompleteMovieLibrary(endpoint, params, abort: abort);
+      if (completeRows.isEmpty) {
+        return LibraryPage<MediaItem>(items: mapped, totalCount: total, offset: query.offset);
+      }
+      final deduped = mergeDuplicateMovieCopies(_mapItems(completeRows));
+      for (final item in deduped) {
+        final versions = item.mediaVersions;
+        if (versions != null && versions.length > 1) {
+          _mergedMovieVersionsByItemId[item.id] = versions;
+        }
+      }
+      _dedupedMovieLibraries[dedupeKey!] = (fetchedAt: DateTime.now(), items: deduped);
+      return _moviePage(deduped, query.offset, query.limit);
+    } catch (e, stackTrace) {
+      appLogger.w('Jellyfin movie dedupe pass failed; serving the server page', error: e, stackTrace: stackTrace);
+      return LibraryPage<MediaItem>(items: mapped, totalCount: total, offset: query.offset);
+    }
+  }
+
+  String _dedupedMovieKey(String libraryId, Map<String, dynamic> params) {
+    final entries = [
+      for (final entry in params.entries)
+        if (entry.key != 'StartIndex' && entry.key != 'Limit') '${entry.key}=${entry.value}',
+    ]..sort();
+    return '$libraryId\u0000${entries.join('&')}';
+  }
+
+  Future<List<Map<String, dynamic>>> _fetchCompleteMovieLibrary(
+    String endpoint,
+    Map<String, dynamic> params, {
+    AbortController? abort,
+  }) {
+    final fields = params['Fields'];
+    final completeParams =
+        <String, dynamic>{
+            ...params,
+            if (fields is String) 'Fields': fields.contains('MediaSources') ? fields : '$fields,MediaSources',
+          }
+          ..remove('StartIndex')
+          ..remove('Limit');
+    return drainPages<Map<String, dynamic>>(
+      (start, size) async {
+        if (start >= _movieCompletenessMaxItems) {
+          return const LibraryPage(items: <Map<String, dynamic>>[], totalCount: 0);
+        }
+        final response = await _getItemsPage(endpoint, {
+          ...completeParams,
+          'StartIndex': '$start',
+          'Limit': '$size',
+        }, abort: abort);
+        throwIfHttpError(response);
+        return _pagedItems(response.data, offset: start, requestedSize: size, map: (rows) => rows);
+      },
+      pageSize: _movieCompletenessPageSize,
+      abort: abort,
+      stopOnShortPage: true,
+    );
+  }
+
+  Future<MediaServerResponse> _getItemsPage(
+    String endpoint,
+    Map<String, dynamic> params, {
+    AbortController? abort,
+  }) async {
+    if (!_isFnMovServer) {
+      return _http.get(endpoint, queryParameters: params, abort: abort);
+    }
+    final shapeKey = _itemsQueryShapeKey(endpoint, params);
+    final savedType = _singleItemTypeFallbacks[shapeKey];
+    final requestParams = savedType == null ? params : _replaceItemTypes(params, savedType);
+    final style = _useLowerCaseQueryKeys;
+    final response = await _http.get(
+      endpoint,
+      queryParameters: style == true ? _lowerFirstKeys(requestParams) : requestParams,
+      abort: abort,
+    );
+    if (style == false || response.statusCode < 200 || response.statusCode >= 300) return response;
+    if (_itemsArray(response.data).isNotEmpty || _reportedTotal(response.data) > 0) {
+      _useLowerCaseQueryKeys = style == true;
+      return response;
+    }
+
+    if (style != true) {
+      final lowerResponse = await _http.get(endpoint, queryParameters: _lowerFirstKeys(requestParams), abort: abort);
+      if (lowerResponse.statusCode >= 200 &&
+          lowerResponse.statusCode < 300 &&
+          (_itemsArray(lowerResponse.data).isNotEmpty || _reportedTotal(lowerResponse.data) > 0)) {
+        _useLowerCaseQueryKeys = true;
+        return lowerResponse;
+      }
+    }
+
+    // FnMOV rejects a multi-type `includeItemTypes` list outright, even though
+    // the collection is homogenous. Probe the individual leaf types once and
+    // remember the one this query shape actually serves.
+    for (final type in _splitItemTypes(requestParams)) {
+      final typed = _replaceItemTypes(requestParams, type);
+      final typedResponse = await _http.get(endpoint, queryParameters: _lowerFirstKeys(typed), abort: abort);
+      if (typedResponse.statusCode >= 200 &&
+          typedResponse.statusCode < 300 &&
+          (_itemsArray(typedResponse.data).isNotEmpty || _reportedTotal(typedResponse.data) > 0)) {
+        _useLowerCaseQueryKeys = true;
+        _singleItemTypeFallbacks[shapeKey] = type;
+        return typedResponse;
+      }
+    }
+    return response;
+  }
+
+  bool get _isFnMovServer {
+    final name = connection.serverName.toLowerCase();
+    return name.contains('fnmov') || name.contains('飞牛');
+  }
+
+  static String _itemsQueryShapeKey(String endpoint, Map<String, dynamic> params) {
+    final entries = [
+      for (final entry in params.entries)
+        if (!const {'StartIndex', 'Limit', 'startIndex', 'limit'}.contains(entry.key)) '${entry.key}=${entry.value}',
+    ]..sort();
+    return '$endpoint\u0000${entries.join('&')}';
+  }
+
+  static Map<String, dynamic> _replaceItemTypes(Map<String, dynamic> params, String type) {
+    final copy = <String, dynamic>{
+      for (final entry in params.entries)
+        if (entry.key.toLowerCase() != 'includeitemtypes') entry.key: entry.value,
+    };
+    copy['IncludeItemTypes'] = type;
+    return copy;
+  }
+
+  static Iterable<String> _splitItemTypes(Map<String, dynamic> params) sync* {
+    String? raw;
+    for (final entry in params.entries) {
+      if (entry.key.toLowerCase() == 'includeitemtypes') {
+        raw = entry.value?.toString();
+        break;
+      }
+    }
+    final types = raw?.split(',').map((type) => type.trim()).where((type) => type.isNotEmpty).toList() ?? const [];
+    if (types.length < 2) return;
+    for (final type in const ['Movie', 'Series', 'Episode', 'Audio', 'Video']) {
+      if (types.contains(type)) yield type;
+    }
+  }
+
+  static Map<String, dynamic> _lowerFirstKeys(Map<String, dynamic> params) => {
+    for (final entry in params.entries)
+      if (entry.key.isEmpty)
+        entry.key: entry.value
+      else
+        entry.key[0].toLowerCase() + entry.key.substring(1): entry.value,
+  };
+
+  static int _reportedTotal(Object? data) {
+    if (data is! Map) return 0;
+    final total = data['TotalRecordCount'];
+    return total is int ? total : 0;
+  }
+
+  LibraryPage<MediaItem> _moviePage(List<MediaItem> items, int offset, int limit) {
+    if (offset >= items.length) {
+      return LibraryPage<MediaItem>(items: const [], totalCount: items.length, offset: offset);
+    }
+    final end = (offset + limit).clamp(offset, items.length);
+    return LibraryPage<MediaItem>(
+      items: List.unmodifiable(items.sublist(offset, end)),
+      totalCount: items.length,
+      offset: offset,
+    );
   }
 
   /// Jellyfin's `/Items/Filters` returns Genres / OfficialRatings / Tags /
@@ -854,7 +1067,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     try {
       final cached = await cache.getIfFresh(ServerId(cacheServerId), endpoint, maxAge: playbackMetadataCacheFreshness);
       if (cached != null) {
-        final item = _mapItem(cached);
+        final item = _applyMergedMovieVersions(_mapItem(cached));
         if (item != null) return item;
       }
     } catch (e, st) {
@@ -877,7 +1090,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     //     when present, otherwise rethrow.
     if (isOfflineMode) {
       final cached = await cache.get(ServerId(cacheServerId), endpoint);
-      if (cached is Map<String, dynamic>) return _mapItem(cached);
+      if (cached is Map<String, dynamic>) return _applyMergedMovieVersions(_mapItem(cached));
       return null;
     }
     try {
@@ -890,7 +1103,7 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
       } catch (e, st) {
         appLogger.w('JellyfinClient.fetchItem cache write failed', error: e, stackTrace: st);
       }
-      return _mapItem(data);
+      return _applyMergedMovieVersions(_mapItem(data));
     } on MediaServerHttpException catch (e) {
       if (e.statusCode == 404) return null;
       // An answered request (401/403/5xx) or a client-side cancellation must
@@ -913,13 +1126,20 @@ mixin _JellyfinBrowseMethods on _JellyfinClientInternals {
     }
   }
 
+  MediaItem? _applyMergedMovieVersions(MediaItem? item) {
+    if (item == null || item.kind != MediaKind.movie) return item;
+    final versions = _mergedMovieVersionsByItemId[item.id];
+    if (versions == null || versions.isEmpty) return item;
+    return item.copyWith(mediaVersions: versions);
+  }
+
   /// Best-effort cached-row read for [_fetchItemOnce]'s failure fallbacks.
   /// Returns null on miss or on a cache/mapping error (logged) so the caller
   /// rethrows its original failure.
   Future<MediaItem?> _cachedItemFallback(String endpoint) async {
     try {
       final cached = await cache.get(ServerId(cacheServerId), endpoint);
-      if (cached is Map<String, dynamic>) return _mapItem(cached);
+      if (cached is Map<String, dynamic>) return _applyMergedMovieVersions(_mapItem(cached));
     } catch (e, st) {
       appLogger.w('JellyfinClient.fetchItem cache fallback failed', error: e, stackTrace: st);
     }

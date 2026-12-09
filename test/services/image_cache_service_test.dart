@@ -246,5 +246,27 @@ void main() {
       expect(persisted, isNotEmpty);
       expect(persisted.join(), isNot(contains(token)));
     });
+
+    test('adds the MediaBrowser auth header for Jellyfin artwork', () async {
+      final dir = await Directory.systemTemp.createTemp('artwork_cache_test');
+      addTearDown(() => dir.delete(recursive: true));
+      final requests = <http.BaseRequest>[];
+      final manager = PlexImageCacheManager.forTesting(
+        httpClientFactory: () => MockClient((request) async {
+          requests.add(request);
+          return http.Response.bytes([1, 2, 3], 200);
+        }),
+        cacheDirectoryProvider: () async => dir,
+      );
+
+      final url = 'https://jf.example/Items/1/Images/Primary?api_key=$token';
+      await manager.getFileStream(url).firstWhere((r) => r is FileInfo);
+      await manager.dispose();
+
+      final request = requests.single;
+      final auth = request.headers.entries.firstWhere((e) => e.key.toLowerCase() == 'x-emby-authorization').value;
+      expect(auth, 'MediaBrowser Token="$token"');
+      expect(request.headers['X-Emby-Token'], token);
+    });
   });
 }

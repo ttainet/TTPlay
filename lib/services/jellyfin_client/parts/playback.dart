@@ -436,6 +436,27 @@ mixin _JellyfinPlaybackMethods on _JellyfinClientInternals {
         ? buildAudioDirectStreamUrl(metadata.id, container: effectiveContainer, mediaSourceId: pinnedSourceId)
         : buildDirectStreamUrl(metadata.id, container: effectiveContainer, mediaSourceId: pinnedSourceId);
 
+    // FnMOV (飞牛影视) does not implement PlaybackInfo and cannot serve a
+    // `.strm` item through `/Videos/{id}/stream`; its own web-player API
+    // resolves the URL inside the .strm file. Only take this path for .strm
+    // sources so ordinary Jellyfin playback is untouched.
+    final sourcePath = bundle.selectedSource['Path'];
+    if (!isTrack &&
+        sourcePath is String &&
+        sourcePath.toLowerCase().endsWith('.strm') &&
+        dialect == MediaBrowserDialect.jellyfin) {
+      final directUrl = await FnMovPlaybackApi.resolveDirectUrl(
+        baseUrl: connection.baseUrl,
+        accessToken: connection.accessToken,
+        itemId: metadata.id,
+      );
+      if (directUrl != null && directUrl.isNotEmpty) {
+        videoUrl = directUrl;
+        isTranscoding = false;
+        fallbackReason = null;
+      }
+    }
+
     return PlaybackInitializationResult(
       availableVersions: bundle.availableVersions,
       videoUrl: videoUrl,
@@ -1068,11 +1089,24 @@ mixin _JellyfinPlaybackMethods on _JellyfinClientInternals {
     return const ExternalIds();
   }
 
-  /// MediaBrowser embeds the access token in the URL query string rather than
-  /// relying on headers, so the player needs no extra headers for direct
-  /// streams.
+  /// MediaBrowser normally embeds the access token in the URL query string,
+  /// but some Jellyfin-compatible servers (notably FnMOV / 飞牛影视) ignore
+  /// the query token on media routes and require the `X-Emby-Authorization`
+  /// header instead. The player can send headers on its HTTP requests, so
+  /// carry the same identity headers the API client uses for every direct
+  /// stream as well.
   @override
-  Map<String, String> get streamHeaders => const {};
+  Map<String, String> get streamHeaders {
+    final headers = <String, String>{};
+    for (final key in const ['Authorization', 'X-Emby-Authorization']) {
+      final value = _http.defaultHeaders[key];
+      if (value != null && value.isNotEmpty) headers[key] = value;
+    }
+    if (connection.accessToken.isNotEmpty) {
+      headers['X-Emby-Token'] = connection.accessToken;
+    }
+    return Map.unmodifiable(headers);
+  }
 
   /// Shared body for the `/Sessions/Playing[/Progress]` pair — only [path] and
   /// [isPaused] differ between start and progress. Shape mirrors the Jellyfin

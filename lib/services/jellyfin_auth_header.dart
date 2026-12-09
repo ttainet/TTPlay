@@ -44,6 +44,28 @@ String buildJellyfinAuthHeader({
   return 'MediaBrowser ${parts.join(', ')}';
 }
 
+/// Headers that carry a Jellyfin/Emby device identity on a request.
+///
+/// Jellyfin and Emby accept the same `MediaBrowser ...` value under both the
+/// modern `Authorization` header and the legacy `X-Emby-Authorization`
+/// header. Sending both is required for servers such as FnMOV (飞牛影视):
+/// its `/Users/AuthenticateByName` handler only reads
+/// `X-Emby-Authorization` and answers 400 with "X-Emby-Authorization is
+/// missing" when a client sends only `Authorization`.
+///
+/// [accessToken] is included as `X-Emby-Token` for older Emby/Jellyfin
+/// builds that still look for the token there. The token is already embedded
+/// in [authHeader], so this is a compatibility duplicate, not a third form
+/// of authentication.
+Map<String, String> buildJellyfinAuthHeaders({required String authHeader, String? accessToken}) {
+  final token = accessToken?.trim();
+  return {
+    'Authorization': authHeader,
+    'X-Emby-Authorization': authHeader,
+    if (token != null && token.isNotEmpty) 'X-Emby-Token': token,
+  };
+}
+
 /// The `Client` name for the same header, with the platform appended the way
 /// the first-party apps do (`Jellyfin Android TV`, `Swiftfin tvOS`). Neither
 /// Jellyfin nor Emby exposes a platform field on a session, so dashboards and

@@ -144,4 +144,56 @@ void main() {
     expect(session.closed, isTrue);
     await expectLater(driver.check(), throwsA(isA<StorageException>()));
   });
+
+  group('SmbShareAddress.parse', () {
+    test('keeps separate host and share fields unchanged', () {
+      final address = SmbShareAddress.parse(host: 'nas', share: 'Media');
+      expect(address.host, 'nas');
+      expect(address.share, 'Media');
+      expect(address.rootPath, '');
+      expect(address.isValid, isTrue);
+    });
+
+    test('parses a Windows UNC path with a sub-folder', () {
+      final address = SmbShareAddress.parse(host: r'\\nas\media\links');
+      expect(address.host, 'nas');
+      expect(address.share, 'media');
+      expect(address.rootPath, 'links');
+      expect(address.isValid, isTrue);
+    });
+
+    test('parses an SMB URL with a sub-folder', () {
+      final address = SmbShareAddress.parse(host: 'smb://nas/media/links');
+      // Uri normalizes the host; SMB host names are case-insensitive.
+      expect(address.host, 'nas');
+      expect(address.share, 'media');
+      expect(address.rootPath, 'links');
+    });
+
+    test('accepts a pasted share path in the share field', () {
+      final address = SmbShareAddress.parse(host: 'nas', share: r'media\links');
+      expect(address.host, 'nas');
+      expect(address.share, 'media');
+      expect(address.rootPath, 'links');
+    });
+
+    test('does not duplicate a share also pasted in the host field', () {
+      final address = SmbShareAddress.parse(host: r'\\nas\media\links', share: 'media');
+      expect(address.host, 'nas');
+      expect(address.share, 'media');
+      expect(address.rootPath, 'links');
+    });
+
+    test('an explicit root path wins over the sub-folder in the host', () {
+      final address = SmbShareAddress.parse(host: r'\\nas\media\links', rootPath: '/Movies');
+      expect(address.host, 'nas');
+      expect(address.share, 'media');
+      expect(address.rootPath, '/Movies');
+    });
+
+    test('rejects an address without a host or share', () {
+      expect(SmbShareAddress.parse(host: '', share: '').isValid, isFalse);
+      expect(SmbShareAddress.parse(host: r'\\nas').isValid, isFalse);
+    });
+  });
 }

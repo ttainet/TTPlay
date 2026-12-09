@@ -116,8 +116,30 @@ class _ArtworkCredentialInterceptor extends HttpInterceptor {
   void onRequest(HttpRequestData request, HttpRequestHandler handler) {
     final credentialedUrl = request.headers.remove(_credentialedUrlHeader);
     if (credentialedUrl != null) request.url = credentialedUrl;
+    final mediaBrowserToken = _mediaBrowserTokenFromUrl(request.url);
+    if (mediaBrowserToken != null) {
+      // FnMOV (飞牛影视) only accepts MediaBrowser credentials in
+      // X-Emby-Authorization; its image routes ignore the api_key query
+      // parameter. Attach the same header the API client uses so artwork
+      // loads on both FnMOV and standard Jellyfin/Emby servers.
+      request.headers.putIfAbsent(
+        'X-Emby-Authorization',
+        () => 'MediaBrowser Token="${Uri.encodeComponent(mediaBrowserToken)}"',
+      );
+      request.headers.putIfAbsent('X-Emby-Token', () => mediaBrowserToken);
+    }
     handler.next(request);
   }
+}
+
+String? _mediaBrowserTokenFromUrl(String url) {
+  final token = Uri.tryParse(url)?.queryParameters;
+  if (token == null) return null;
+  for (final key in const ['api_key', 'ApiKey']) {
+    final value = token[key]?.trim();
+    if (value != null && value.isNotEmpty) return value;
+  }
+  return null;
 }
 
 /// CE closes each factory-created client after a download. Wrap the app-wide

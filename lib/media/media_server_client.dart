@@ -666,8 +666,10 @@ abstract class MediaServerClient {
 
   /// Headers that must be attached when the player fetches a direct-play
   /// URL from this server. Plex requires `X-Plex-Token` (and identity
-  /// headers); Jellyfin embeds its `api_key` in the query string and
-  /// returns an empty map. Player code should pass these through to the
+  /// headers); Jellyfin normally embeds its `api_key` in the query string but
+  /// also returns its MediaBrowser identity headers because some compatible
+  /// servers (FnMOV / 飞牛影视) only authenticate media requests through
+  /// `X-Emby-Authorization`. Player code should pass these through to the
   /// engine alongside the URL.
   Map<String, String> get streamHeaders;
 

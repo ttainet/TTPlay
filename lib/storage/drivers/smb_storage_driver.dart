@@ -25,6 +25,78 @@ abstract interface class SmbSession {
 
 typedef SmbSessionFactory = Future<SmbSession> Function();
 
+/// A parsed SMB share target.
+///
+/// The mount editor asks for a host and a share separately, but users often
+/// paste the address they already use in Explorer: `\\NAS\Media`, an
+/// `smb://NAS/Media` URL, or a deeper `\\NAS\Media\Movies` path. Parse all of
+/// those into the host/share/root-path triple the driver needs instead of
+/// rejecting the paste as "missing a share".
+class SmbShareAddress {
+  const SmbShareAddress({required this.host, required this.share, this.rootPath = ''});
+
+  final String host;
+  final String share;
+
+  /// Sub-folder of [share] to expose as the mount root, or an empty string.
+  final String rootPath;
+
+  bool get isValid => host.isNotEmpty && share.isNotEmpty;
+
+  /// Parses a host field that may contain a UNC path, an SMB URL, or just a
+  /// host name. [share] and [rootPath] supply the separate form fields; an
+  /// explicit non-empty [rootPath] wins over a folder found in [host].
+  static SmbShareAddress parse({required String? host, String? share, String? rootPath}) {
+    var parsedHost = (host ?? '').trim();
+    var parsedShare = (share ?? '').trim();
+    var pathSegments = <String>[];
+
+    final lowerHost = parsedHost.toLowerCase();
+    if (lowerHost.startsWith('smb://') || lowerHost.startsWith('smb2://')) {
+      final uri = Uri.tryParse(parsedHost);
+      if (uri != null) {
+        parsedHost = uri.host;
+        pathSegments = uri.pathSegments.where((segment) => segment.isNotEmpty).toList();
+      }
+    } else {
+      final normalized = parsedHost.replaceAll('\\', '/');
+      if (normalized.startsWith('//')) {
+        pathSegments = normalized.substring(2).split('/').where((segment) => segment.isNotEmpty).toList();
+      } else if (normalized.contains('/')) {
+        pathSegments = normalized.split('/').where((segment) => segment.isNotEmpty).toList();
+      }
+      if (pathSegments.isNotEmpty) parsedHost = pathSegments.removeAt(0);
+    }
+
+    // A bare `host:445` is also common in pasted addresses. Uri knows how to
+    // separate the authority from the port, including bracketed IPv6 hosts.
+    if (parsedHost.isNotEmpty && parsedHost.contains(':') && !parsedHost.startsWith('[')) {
+      final authority = Uri.tryParse('smb://$parsedHost');
+      if (authority != null && authority.host.isNotEmpty) parsedHost = authority.host;
+    }
+
+    final shareSegments = parsedShare.replaceAll('\\', '/').split('/').where((segment) => segment.isNotEmpty).toList();
+    if (shareSegments.isNotEmpty) {
+      parsedShare = shareSegments.removeAt(0);
+    }
+
+    if (parsedShare.isEmpty && pathSegments.isNotEmpty) {
+      parsedShare = pathSegments.removeAt(0);
+    } else if (pathSegments.isNotEmpty && pathSegments.first.toLowerCase() == parsedShare.toLowerCase()) {
+      // The user filled both fields but also pasted the full UNC path.
+      pathSegments.removeAt(0);
+    }
+
+    final pastedRoot = [...pathSegments, ...shareSegments].join('/');
+    final configuredRoot = (rootPath ?? '').trim();
+    return SmbShareAddress(
+      host: parsedHost,
+      share: parsedShare,
+      rootPath: configuredRoot.isNotEmpty ? configuredRoot : pastedRoot,
+    );
+  }
+}
+
 /// An SMB2/3 share (NAS, Windows share, Samba), optionally rooted at a
 /// sub-folder of the share.
 ///
@@ -36,18 +108,29 @@ class SmbStorageDriver implements StorageDriver {
       _rootSegments = StoragePath.segments(rootPath);
 
   factory SmbStorageDriver.fromMount(StorageMount mount, {bool useFallback = false}) {
-    final host = (useFallback ? mount.configString(MountKeys.fallbackUrl) : null) ?? mount.configString(MountKeys.host);
-    final share = mount.configString(MountKeys.share);
-    if (host == null || share == null) {
+    final rawHost =
+        (useFallback ? mount.configString(MountKeys.fallbackUrl) : null) ?? mount.configString(MountKeys.host);
+    final address = SmbShareAddress.parse(
+      host: rawHost,
+      share: mount.configString(MountKeys.share),
+      rootPath: mount.configString(MountKeys.rootPath),
+    );
+    if (!address.isValid) {
       throw const StorageException(StorageErrorKind.other, 'SMB mount needs a host and a share');
     }
     final user = mount.configString(MountKeys.username);
     final password = mount.secret(MountKeys.secretPassword);
     final domain = mount.configString(MountKeys.domain);
     return SmbStorageDriver(
-      rootPath: mount.configString(MountKeys.rootPath) ?? '',
+      rootPath: address.rootPath,
       connect: () async => _PoolSession(
-        await Smb2Pool.connect(host: host, share: share, user: user, password: password, domain: domain),
+        await Smb2Pool.connect(
+          host: address.host,
+          share: address.share,
+          user: user,
+          password: password,
+          domain: domain,
+        ),
       ),
     );
   }

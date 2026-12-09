@@ -3399,10 +3399,23 @@ void main() {
       expect(auth, contains(RegExp(r'Version="[^"]+"')));
       expect(auth, contains('Token="tok-abc"'));
 
+      // FnMOV (飞牛影视) only reads X-Emby-Authorization on its auth routes,
+      // so every client request must carry the same complete value there.
+      expect(headers['X-Emby-Authorization'], auth);
+
       // Belt-and-suspenders: legacy Emby token header is still present for
       // older servers that prefer it.
       expect(headers['X-Emby-Token'], 'tok-abc');
       expect(headers['Accept'], 'application/json');
+    });
+
+    test('streamHeaders carry the FnMOV-required MediaBrowser auth header', () {
+      final headers = client.streamHeaders;
+      final auth = headers['X-Emby-Authorization'];
+      expect(auth, isNotNull);
+      expect(auth, startsWith('MediaBrowser '));
+      expect(auth, contains('Token="tok-abc"'));
+      expect(headers['X-Emby-Token'], 'tok-abc');
     });
 
     test('names the platform in Client and the device in Device', () async {
