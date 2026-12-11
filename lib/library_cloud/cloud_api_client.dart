@@ -189,6 +189,8 @@ class CloudApiClient {
     if (_closed) throw StateError('CloudApiClient is closed');
   }
 
+  bool get isClosed => _closed;
+
   void close() {
     if (_closed) return;
     _closed = true;

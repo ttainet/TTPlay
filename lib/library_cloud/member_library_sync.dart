@@ -1,16 +1,19 @@
 import 'dart:convert';
 import 'dart:collection';
+import 'dart:math' as math;
 
 import 'package:drift/drift.dart';
 import 'package:collection/collection.dart';
 import '../database/app_database.dart';
 import '../library/deterministic_keys.dart';
 import '../library/media_document_schema.dart';
+import '../library/member_scan_state_store.dart';
 import '../library/member_source_store.dart';
 import '../services/credential_vault.dart';
 import '../storage/drivers/quark_storage_driver.dart';
 import '../storage/mount_manager.dart';
 import '../storage/storage_mount.dart';
+import '../utils/app_logger.dart';
 import 'cloud_api_client.dart';
 import 'cloud_keyring.dart';
 
@@ -32,6 +35,8 @@ class MemberLibrarySync {
   bool _pendingConfigRefresh = false;
   bool _closed = false;
   bool changed = false;
+  bool scanStateUpdatedFromRemote = false;
+  DateTime? lastRemoteScanStateAt;
   String? lastMatchConflict;
 
   Future<void> run({bool refreshConfig = false}) {
@@ -41,6 +46,7 @@ class MemberLibrarySync {
 
   Future<void> _drainRuns() async {
     changed = false;
+    scanStateUpdatedFromRemote = false;
     while (true) {
       final wantConfig = _pendingConfigRefresh;
       _pendingConfigRefresh = false;
@@ -261,6 +267,7 @@ class MemberLibrarySync {
     await _project(reconcileConfig: refreshConfig);
     await _syncDocuments();
     await _projectMediaLinks();
+    await _syncScanStates(reconcileConfig: refreshConfig);
   }
 
   Future<void> _pullConfig() async {
@@ -594,6 +601,8 @@ class MemberLibrarySync {
           if (kind == StorageKind.local) 'originDevice': ?source['origin_device'],
           if (kind == StorageKind.local) MountKeys.rootPath: ?existing?.config[MountKeys.rootPath],
           if (kind == StorageKind.quark) 'linkedQuarkUid': ?source['account_uid'],
+          if (kind == StorageKind.quark && existing?.config.containsKey(MountKeys.autoIncrementalScan) == true)
+            MountKeys.autoIncrementalScan: existing!.config[MountKeys.autoIncrementalScan],
           ...Map<String, dynamic>.from(range['config'] as Map),
           if (includes.isNotEmpty && !includes.contains('/')) MountKeys.includePaths: includes.toList()..sort(),
           if (excludes.isNotEmpty) MountKeys.excludePaths: excludes.toList()..sort(),
@@ -626,6 +635,7 @@ class MemberLibrarySync {
         final secrets = credential == null
             ? (deviceBound ? original?.secrets ?? existing?.secrets ?? <String, String>{} : <String, String>{})
             : Map<String, String>.from(credential['secrets'] as Map);
+        var projectedMountWrite = false;
         if (existing == null ||
             existing.displayName != source['name'] ||
             !_equality.equals(existing.config, config) ||
@@ -635,12 +645,20 @@ class MemberLibrarySync {
             StorageMount(id: id, kind: kind, displayName: source['name'] as String, config: config, secrets: secrets),
           );
           mutated = true;
+          projectedMountWrite = existing != null;
         }
         // A downloaded file can be matched manually before this device scans the mount.
         await db.customStatement(
           'INSERT OR IGNORE INTO member_mount_owners(local_id,scope,source_key,range_key,synced_config_rev) VALUES(?,?,?,?,0)',
           [id, scope, range['source'], e.key],
         );
+        if (projectedMountWrite) {
+          await db.customStatement(
+            'UPDATE member_mount_owners SET synced_config_rev = config_rev '
+            'WHERE local_id = ? AND scope = ? AND synced_config_rev = config_rev - 1',
+            [id, scope],
+          );
+        }
       }
       if (skippedRecords.isEmpty) {
         await db.customStatement(
@@ -663,5 +681,422 @@ class MemberLibrarySync {
     if (!mutated) return;
     changed = true;
     db.markTablesUpdated([db.libraryItems, db.libraryFiles, db.mounts]);
+  }
+
+  Future<void> _syncScanStates({bool reconcileConfig = false}) async {
+    await _applyRemoteScanStates(reconcileConfig: reconcileConfig);
+    await _seedLocalQuarkScanStates();
+    await _pushScanStates();
+  }
+
+  static int? _parseQuarkCheckpointWatermark(String? checkpoint, String rootFolderId) {
+    if (checkpoint == null || !checkpoint.startsWith('$rootFolderId:')) return null;
+    return int.tryParse(checkpoint.substring(rootFolderId.length + 1));
+  }
+
+  Future<void> _applyRemoteScanStates({bool reconcileConfig = false}) async {
+    final rows = await _rows(
+      '''SELECT * FROM member_sync_records
+         WHERE scope=? AND kind='scan_state'
+           AND (dirty=1 OR ?=1 OR NOT EXISTS (
+             SELECT 1 FROM main.member_scan_states s WHERE s.scope=member_sync_records.scope AND s.range_key=member_sync_records.k
+           ))''',
+      [scope, reconcileConfig ? '1' : '0'],
+    );
+    if (rows.isEmpty) return;
+
+    final store = MemberScanStateStore(db);
+    var mutated = false;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+
+    for (final row in rows) {
+      _check();
+      final rangeKey = row.read<String>('k');
+      final isDirty = row.read<int>('dirty') == 1;
+      if (row.data['body'] == null) {
+        if (isDirty) {
+          await db.customStatement(
+            "UPDATE member_sync_records SET dirty=0 WHERE scope=? AND kind='scan_state' AND k=?",
+            [scope, rangeKey],
+          );
+        }
+        continue;
+      }
+      final Map<String, dynamic> remotePayload;
+      try {
+        remotePayload = await _open(row);
+      } catch (e) {
+        appLogger.w('MemberLibrarySync: failed to decrypt scan_state $rangeKey: $e');
+        continue;
+      }
+
+      final rawRoot = (remotePayload['root_folder_id'] as String?)?.trim();
+      final rootFolderId = (rawRoot != null && rawRoot.isNotEmpty) ? rawRoot : QuarkStorageDriver.defaultRootFolderId;
+      final remoteEpoch = (remotePayload['baseline_epoch'] as num?)?.toInt() ?? 0;
+      final remoteWatermark = (remotePayload['quark_watermark'] as num?)?.toInt();
+      final remoteAuto = remotePayload['auto_incremental_scan'] is bool
+          ? remotePayload['auto_incremental_scan'] as bool
+          : null;
+      final remoteAutoUpdatedAt = (remotePayload['auto_updated_at'] as num?)?.toInt() ?? 0;
+      final remoteUpdatedAt = (remotePayload['updated_at'] as num?)?.toInt() ?? 0;
+      final updatedBy = (remotePayload['updated_by'] as String?)?.trim();
+      final clampedRemoteAt = (remoteUpdatedAt > 0 && remoteUpdatedAt <= nowMs) ? remoteUpdatedAt : nowMs;
+
+      final local = await store.getScanState(scope, rangeKey);
+      final localEpoch = local?.baselineEpoch ?? 0;
+      final mergedEpoch = math.max(localEpoch, remoteEpoch);
+
+      int? mergedLocalWm = local?.localWatermark;
+      int? mergedSyncedWm = local?.syncedWatermark;
+      if (remoteWatermark != null) {
+        if (remoteEpoch > localEpoch) {
+          mergedLocalWm = remoteWatermark;
+          mergedSyncedWm = remoteWatermark;
+        } else if (remoteEpoch == localEpoch) {
+          mergedLocalWm = mergedLocalWm == null ? remoteWatermark : math.max(mergedLocalWm, remoteWatermark);
+          mergedSyncedWm = mergedSyncedWm == null ? remoteWatermark : math.max(mergedSyncedWm, remoteWatermark);
+        }
+      }
+
+      bool? mergedAuto = local?.autoIncremental;
+      var mergedAutoUpdatedAt = local?.autoUpdatedAt ?? 0;
+      if (remoteAuto != null && (mergedAuto == null || remoteAutoUpdatedAt > mergedAutoUpdatedAt)) {
+        mergedAuto = remoteAuto;
+        mergedAutoUpdatedAt = remoteAutoUpdatedAt;
+      }
+
+      final mergedRemoteUpdatedAt = math.max(local?.remoteUpdatedAt ?? 0, remoteUpdatedAt);
+      final keepNeedsPush =
+          (local?.needsPush == true) ||
+          localEpoch > remoteEpoch ||
+          (mergedSyncedWm != null && (remoteWatermark == null || mergedSyncedWm > remoteWatermark)) ||
+          (mergedAuto != null && mergedAutoUpdatedAt > remoteAutoUpdatedAt);
+
+      await db.customStatement(
+        '''INSERT INTO main.member_scan_states
+           (scope,range_key,root_folder_id,baseline_epoch,local_watermark,synced_watermark,auto_incremental,auto_updated_at,remote_updated_at,updated_by,needs_push)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(scope,range_key) DO UPDATE SET
+             root_folder_id=excluded.root_folder_id,
+             baseline_epoch=excluded.baseline_epoch,
+             local_watermark=excluded.local_watermark,
+             synced_watermark=excluded.synced_watermark,
+             auto_incremental=excluded.auto_incremental,
+             auto_updated_at=excluded.auto_updated_at,
+             remote_updated_at=excluded.remote_updated_at,
+             updated_by=excluded.updated_by,
+             needs_push=excluded.needs_push''',
+        [
+          scope,
+          rangeKey,
+          rootFolderId,
+          mergedEpoch,
+          mergedLocalWm,
+          mergedSyncedWm,
+          mergedAuto == null ? null : (mergedAuto ? 1 : 0),
+          mergedAutoUpdatedAt,
+          mergedRemoteUpdatedAt,
+          updatedBy ?? local?.updatedBy,
+          keepNeedsPush ? 1 : 0,
+        ],
+      );
+
+      final ownerRows = await _rows(
+        '''SELECT o.local_id FROM member_mount_owners o
+           JOIN mounts m ON m.id=o.local_id
+           WHERE o.scope=? AND o.range_key=? AND m.kind='quark' ''',
+        [scope, rangeKey],
+      );
+      for (final ownerRow in ownerRows) {
+        final mountId = ownerRow.read<String>('local_id');
+        final mount = await mounts.registry.get(mountId);
+        if (mount == null || mount.kind != StorageKind.quark) continue;
+        final mountRoot = mount.configString(MountKeys.rootFolderId) ?? QuarkStorageDriver.defaultRootFolderId;
+
+        if (mountRoot == rootFolderId && mergedSyncedWm != null && mergedEpoch > 0) {
+          final scanState = await (db.select(
+            db.libraryScanStates,
+          )..where((t) => t.mountId.equals(mountId))).getSingleOrNull();
+          final checkpointStr = '$rootFolderId:$mergedSyncedWm';
+          if (scanState == null) {
+            await db
+                .into(db.libraryScanStates)
+                .insert(
+                  LibraryScanStatesCompanion.insert(
+                    mountId: mountId,
+                    scanId: const Value(1),
+                    status: const Value('idle'),
+                    startedAt: Value(clampedRemoteAt),
+                    finishedAt: Value(clampedRemoteAt),
+                    quarkCheckpoint: Value(checkpointStr),
+                  ),
+                );
+            mutated = true;
+          } else {
+            final localScanWm = _parseQuarkCheckpointWatermark(scanState.quarkCheckpoint, rootFolderId);
+            if (localScanWm == null || mergedSyncedWm > localScanWm || remoteEpoch > localEpoch) {
+              final existingFinished = scanState.finishedAt ?? 0;
+              final nextFinished = math.max(existingFinished, clampedRemoteAt);
+              await (db.update(db.libraryScanStates)..where((t) => t.mountId.equals(mountId))).write(
+                LibraryScanStatesCompanion(
+                  status: scanState.status == 'running' ? const Value.absent() : const Value('idle'),
+                  finishedAt: Value(nextFinished),
+                  lastError: const Value(null),
+                  quarkCheckpoint: Value(checkpointStr),
+                ),
+              );
+              mutated = true;
+            } else if (updatedBy != null && updatedBy != device && clampedRemoteAt > (scanState.finishedAt ?? 0)) {
+              await (db.update(db.libraryScanStates)..where((t) => t.mountId.equals(mountId))).write(
+                LibraryScanStatesCompanion(finishedAt: Value(clampedRemoteAt)),
+              );
+            }
+          }
+        }
+
+        if (mergedAuto != null && mount.configBool(MountKeys.autoIncrementalScan) != mergedAuto) {
+          await mounts.registry.updateQuarkOptions(mountId, autoIncrementalScan: mergedAuto, recordSync: false);
+          mutated = true;
+        }
+      }
+
+      if (isDirty && updatedBy != null && updatedBy != device) {
+        scanStateUpdatedFromRemote = true;
+        final at = DateTime.fromMillisecondsSinceEpoch(clampedRemoteAt);
+        if (lastRemoteScanStateAt == null || at.isAfter(lastRemoteScanStateAt!)) {
+          lastRemoteScanStateAt = at;
+        }
+      }
+
+      if (isDirty) {
+        await db.customStatement("UPDATE member_sync_records SET dirty=0 WHERE scope=? AND kind='scan_state' AND k=?", [
+          scope,
+          rangeKey,
+        ]);
+      }
+    }
+
+    if (mutated) {
+      changed = true;
+      db.markTablesUpdated([db.mounts, db.libraryScanStates]);
+    }
+  }
+
+  Future<void> _seedLocalQuarkScanStates() async {
+    final owners = await _rows(
+      '''SELECT o.local_id, o.range_key
+         FROM member_mount_owners o
+         JOIN mounts m ON m.id=o.local_id
+         WHERE o.scope=? AND o.range_key IS NOT NULL AND m.kind='quark'
+         ORDER BY o.local_id GLOB 'member:*', o.local_id''',
+      [scope],
+    );
+    if (owners.isEmpty) return;
+
+    final store = MemberScanStateStore(db);
+    for (final row in owners) {
+      final mountId = row.read<String>('local_id');
+      final rangeKey = row.read<String>('range_key');
+      final mount = await mounts.registry.get(mountId);
+      if (mount == null || mount.kind != StorageKind.quark) continue;
+      final rootFolderId = mount.configString(MountKeys.rootFolderId) ?? QuarkStorageDriver.defaultRootFolderId;
+      final autoInc = mount.configBool(MountKeys.autoIncrementalScan);
+      final existing = await store.getScanState(scope, rangeKey);
+      final scanState = await (db.select(
+        db.libraryScanStates,
+      )..where((t) => t.mountId.equals(mountId))).getSingleOrNull();
+      final localWm = _parseQuarkCheckpointWatermark(scanState?.quarkCheckpoint, rootFolderId);
+
+      if (localWm != null && (existing == null || existing.syncedWatermark == null)) {
+        final hasPendingVideos = (await _rows(
+          "SELECT 1 FROM library_files WHERE mount_id=? AND role='video' AND match_state='pending' LIMIT 1",
+          [mountId],
+        )).isNotEmpty;
+        if (!hasPendingVideos) {
+          await store.recordFullScanBaseline(
+            mountId: mountId,
+            rootFolderId: rootFolderId,
+            watermark: localWm,
+            autoIncremental: autoInc,
+          );
+        }
+      } else if (existing == null && autoInc && !mountId.startsWith('member:')) {
+        await store.recordAutoIncrementalToggle(
+          mountId: mountId,
+          rootFolderId: rootFolderId,
+          enabled: true,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
+    }
+  }
+
+  Future<void> _pushScanStates() async {
+    final hasPendingMedia = (await _rows(
+      'SELECT 1 FROM library_items WHERE scope=? AND sync_mark IS NOT NULL LIMIT 1',
+      [scope],
+    )).isNotEmpty;
+
+    for (var attempt = 0; attempt < 2; attempt++) {
+      _check();
+      final pendingRows = await _rows('SELECT * FROM main.member_scan_states WHERE scope=? AND needs_push=1', [scope]);
+      if (pendingRows.isEmpty) return;
+
+      final items = <Map<String, dynamic>>[];
+      final meta = <({String rangeKey, bool clearNeedsPush, Map<String, dynamic> payload})>[];
+
+      for (final rawRow in pendingRows) {
+        final rangeKey = rawRow.read<String>('range_key');
+        final rootFolderId = rawRow.read<String>('root_folder_id');
+        final localEpoch = rawRow.read<int>('baseline_epoch');
+        final localSyncedWm = rawRow.readNullable<int>('synced_watermark');
+        final rawAuto = rawRow.readNullable<int>('auto_incremental');
+        final localAuto = rawAuto == null ? null : rawAuto == 1;
+        final localAutoAt = rawRow.read<int>('auto_updated_at');
+
+        final record = (await _rows(
+          "SELECT rev, body FROM member_sync_records WHERE scope=? AND kind='scan_state' AND k=?",
+          [scope, rangeKey],
+        )).firstOrNull;
+        final remoteRev = record?.read<int>('rev') ?? 0;
+        Map<String, dynamic>? remotePayload;
+        if (record != null && record.data['body'] != null) {
+          try {
+            remotePayload = await _open(record);
+          } catch (_) {
+            remotePayload = null;
+          }
+        }
+        final remoteRoot = (remotePayload?['root_folder_id'] as String?)?.trim();
+        final remoteEpoch = (remotePayload?['baseline_epoch'] as num?)?.toInt() ?? 0;
+        final remoteWm = (remotePayload?['quark_watermark'] as num?)?.toInt();
+        final remoteAuto = remotePayload?['auto_incremental_scan'] is bool
+            ? remotePayload!['auto_incremental_scan'] as bool
+            : null;
+        final remoteAutoAt = (remotePayload?['auto_updated_at'] as num?)?.toInt() ?? 0;
+
+        final epochToSend = math.max(localEpoch, remoteEpoch);
+        int? watermarkToSend;
+        if (hasPendingMedia) {
+          watermarkToSend = remoteWm;
+        } else if (epochToSend > remoteEpoch) {
+          watermarkToSend = localSyncedWm;
+        } else if (localSyncedWm != null && remoteWm != null) {
+          watermarkToSend = math.max(localSyncedWm, remoteWm);
+        } else {
+          watermarkToSend = localSyncedWm ?? remoteWm;
+        }
+
+        final bool? autoToSend;
+        final int autoAtToSend;
+        if (remoteAuto == null || (localAuto != null && localAutoAt > remoteAutoAt)) {
+          autoToSend = localAuto;
+          autoAtToSend = localAutoAt;
+        } else {
+          autoToSend = remoteAuto;
+          autoAtToSend = remoteAutoAt;
+        }
+
+        if (watermarkToSend == null && autoToSend == null) {
+          await db.customStatement('UPDATE main.member_scan_states SET needs_push=0 WHERE scope=? AND range_key=?', [
+            scope,
+            rangeKey,
+          ]);
+          continue;
+        }
+
+        final sameAsRemote =
+            remotePayload != null &&
+            remoteRoot == rootFolderId &&
+            remoteEpoch == epochToSend &&
+            remoteWm == watermarkToSend &&
+            remoteAuto == autoToSend &&
+            remoteAutoAt == autoAtToSend;
+        final canClearPush = !hasPendingMedia || localSyncedWm == null || localSyncedWm == watermarkToSend;
+        if (sameAsRemote) {
+          if (canClearPush) {
+            await db.customStatement('UPDATE main.member_scan_states SET needs_push=0 WHERE scope=? AND range_key=?', [
+              scope,
+              rangeKey,
+            ]);
+          }
+          continue;
+        }
+
+        final payload = <String, dynamic>{
+          'range': rangeKey,
+          'root_folder_id': rootFolderId,
+          'baseline_epoch': epochToSend,
+          'quark_watermark': ?watermarkToSend,
+          'auto_incremental_scan': ?autoToSend,
+          if (autoAtToSend > 0) 'auto_updated_at': autoAtToSend,
+          'updated_by': device,
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        };
+        final digest = _hash(['scan_state', rangeKey, payload]);
+        final ciphertext = await CloudKeyring.encryptCredentialJson(
+          masterKey: key,
+          payload: payload,
+          aad: _aad('scan_state', rangeKey),
+        );
+        items.add({
+          'kind': 'scan_state',
+          'key': rangeKey,
+          'digest': digest,
+          'revision': remoteRev,
+          'ciphertext': ciphertext,
+        });
+        meta.add((rangeKey: rangeKey, clearNeedsPush: canClearPush, payload: payload));
+      }
+
+      if (items.isEmpty) return;
+
+      final Map<String, dynamic> reply;
+      try {
+        _check();
+        reply = await api.postJson(endpoint, body: {'items': items});
+      } on CloudApiException catch (e) {
+        if (e.statusCode == 400) {
+          appLogger.w('MemberLibrarySync: server rejected scan_state (${e.message}), skipping');
+          return;
+        }
+        rethrow;
+      }
+      _check();
+      final acks = reply['acks'] as List;
+      if (acks.length != items.length) throw const FormatException('Incomplete scan_state acknowledgement');
+
+      var hasConflict = false;
+      await db.transaction(() async {
+        for (var i = 0; i < items.length; i++) {
+          final ack = acks[i] as Map;
+          final applied = ack['applied'] == true;
+          final rev = ack['revision'] as int;
+          final item = items[i];
+          final entry = meta[i];
+          if (applied) {
+            await db.customStatement(
+              '''INSERT INTO member_sync_records(scope,kind,k,rev,body,local_digest,dirty)
+                 VALUES(?,'scan_state',?,?,?,?,0)
+                 ON CONFLICT(scope,kind,k) DO UPDATE SET
+                   rev=excluded.rev,body=excluded.body,local_digest=excluded.local_digest,dirty=0''',
+              [scope, entry.rangeKey, rev, item['ciphertext'], item['digest']],
+            );
+            if (entry.clearNeedsPush) {
+              await db.customStatement(
+                'UPDATE main.member_scan_states SET needs_push=0 WHERE scope=? AND range_key=?',
+                [scope, entry.rangeKey],
+              );
+            }
+          } else {
+            hasConflict = true;
+          }
+        }
+      });
+
+      if (!hasConflict) return;
+      await _pull();
+      await _applyRemoteScanStates();
+    }
   }
 }

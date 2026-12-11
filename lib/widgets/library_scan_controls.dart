@@ -7,6 +7,7 @@ import '../i18n/strings.g.dart';
 import '../library/library_scan_service.dart';
 import '../library/library_scrape_runner.dart';
 import '../storage/storage_mount.dart';
+import '../ttplay/ttplay_session_binder.dart';
 import '../utils/app_logger.dart';
 import '../utils/dialogs.dart';
 import '../utils/snackbar_helper.dart';
@@ -19,7 +20,22 @@ T? _readOptional<T>(BuildContext context) {
   }
 }
 
-Future<void> triggerLocalToolbarIncrementalRefresh(BuildContext context, {required String source}) async {
+Future<void> triggerLocalToolbarIncrementalRefresh(
+  BuildContext context, {
+  required String source,
+  bool syncCloudFirst = false,
+}) async {
+  if (syncCloudFirst) {
+    final binder = _readOptional<TtplaySessionBinder>(context);
+    if (binder != null && binder.isMediaLibraryV1Active) {
+      try {
+        await binder.syncCloudProjection(full: false);
+      } catch (e) {
+        appLogger.d('Pre-incremental cloud sync skipped from $source: $e');
+      }
+      if (!context.mounted) return;
+    }
+  }
   final scans = _readOptional<LibraryScanService>(context);
   if (scans == null) {
     appLogger.i('[夸克扫描] $source刷新跳过增量检查，本机媒体库扫描服务未启用');

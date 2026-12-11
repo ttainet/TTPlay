@@ -100,9 +100,50 @@ Future<void> createSourceBindingSchema(AppDatabase db) async {
   }
 }
 
+Future<void> ensureSharedScanStateSchema(AppDatabase db) async {
+  for (final sql in const [
+    '''CREATE TABLE IF NOT EXISTS main.member_scan_states (
+        scope TEXT NOT NULL,
+        range_key TEXT NOT NULL,
+        root_folder_id TEXT NOT NULL,
+        baseline_epoch INTEGER NOT NULL DEFAULT 0,
+        local_watermark INTEGER,
+        synced_watermark INTEGER,
+        auto_incremental INTEGER,
+        auto_updated_at INTEGER NOT NULL DEFAULT 0,
+        remote_updated_at INTEGER NOT NULL DEFAULT 0,
+        updated_by TEXT,
+        needs_push INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, range_key))''',
+    '''CREATE TABLE IF NOT EXISTS main.member_known_files (
+        scope TEXT NOT NULL,
+        range_key TEXT NOT NULL,
+        fid TEXT NOT NULL,
+        media_id TEXT NOT NULL,
+        remote_id TEXT,
+        path TEXT NOT NULL,
+        parent_dir TEXT NOT NULL,
+        size INTEGER,
+        mtime INTEGER,
+        season INTEGER,
+        episode INTEGER,
+        locked INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (scope, range_key, fid))''',
+    'CREATE INDEX IF NOT EXISTS main.idx_member_known_files_media ON member_known_files(scope, media_id)',
+    'CREATE INDEX IF NOT EXISTS main.idx_member_known_files_remote ON member_known_files(scope, range_key, remote_id) WHERE remote_id IS NOT NULL',
+    'CREATE INDEX IF NOT EXISTS main.idx_member_known_files_dir ON member_known_files(scope, range_key, parent_dir)',
+    '''CREATE TABLE IF NOT EXISTS main.member_known_files_meta (
+        scope TEXT PRIMARY KEY,
+        backfill_version INTEGER NOT NULL DEFAULT 0)''',
+  ]) {
+    await db.customStatement(sql);
+  }
+}
+
 /// A TEMP object can refer to tables in both database files. Install the
 /// projection and referential actions on every writer, including after reopen.
 Future<void> installScanRelations(AppDatabase db) async {
+  await ensureSharedScanStateSchema(db);
   await _installScanForeignKeys(db);
   // The numeric handle is used in existing offline documents. Reserve it in
   // main and reclaim it only for the same source after a cache rebuild.

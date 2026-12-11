@@ -205,6 +205,11 @@ class LibraryAccountState {
     await db.customStatement(
       'UPDATE member_sync_records SET dirty=1 WHERE body IS NOT NULL AND scope IN (SELECT scope FROM member_sync_active)',
     );
+    await db.customStatement('DELETE FROM member_known_files WHERE scope IN (SELECT scope FROM member_sync_active)');
+    await db.customStatement(
+      'DELETE FROM member_known_files_meta WHERE scope IN (SELECT scope FROM member_sync_active)',
+    );
+    await db.customStatement('DELETE FROM member_scan_states WHERE scope IN (SELECT scope FROM member_sync_active)');
     await db.customUpdate(
       "DELETE FROM library_settings WHERE key GLOB 'cloud-projection-seq:*'",
       updates: {db.librarySettings},

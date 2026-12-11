@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io' show Directory, Platform, ProcessInfo;
+import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse;
 import 'package:flutter/foundation.dart';
 // ignore: depend_on_referenced_packages
@@ -1791,11 +1792,15 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
       scrapeRunner: _libraryScrapeRunner,
       onPostersRestored: () => _libraryScanService.notifyLibraryChanged(),
     );
+    final scanRandom = math.Random();
     _libraryScanService = LibraryScanService(
       repository: _libraryRepository,
       scanner: LibraryScanner(_appDatabase, _libraryRepository),
       mounts: _mountManager,
       scrape: _libraryScrapeRunner.scrapePending,
+      backgroundIntervalProvider: () => PlatformDetector.isDesktopOS()
+          ? LibraryScanService.automaticInterval
+          : Duration(minutes: 3, seconds: scanRandom.nextInt(31)),
     );
     _mountManager.onReachabilityChanged = _libraryScanService.notifyLibraryChanged;
 
@@ -1826,6 +1831,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
       onLocalLibraryMutated: _libraryScanService.notifyLibraryChanged,
     );
     _ttplaySessionBinder.attachIptvProvider(_iptvProvider);
+    _libraryScanService.onCatalogChanged = (_) => _ttplaySessionBinder.scheduleCatalogSync();
     if (bootstrap?.loginMode != null) {
       unawaited(_appSessionController.initialize());
     }

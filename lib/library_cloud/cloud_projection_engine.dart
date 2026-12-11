@@ -1155,7 +1155,7 @@ class CloudProjectionEngine {
     if (!_listeningEvents) return;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
-    unawaited(_sseSub?.cancel());
+    unawaited(_sseSub?.cancel().catchError((Object _) {}));
     final isReconnect = _hasConnectedSseOnce;
     _hasConnectedSseOnce = true;
 
@@ -1233,7 +1233,7 @@ class CloudProjectionEngine {
     _reconnectTimer = null;
     _resyncTimer?.cancel();
     _resyncTimer = null;
-    unawaited(_sseSub?.cancel());
+    unawaited(_sseSub?.cancel().catchError((Object _) {}));
     _sseSub = null;
   }
 

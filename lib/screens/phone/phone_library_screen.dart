@@ -175,7 +175,7 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
   Future<void> manualRefresh() async {
     if (_isManualRefreshing) return;
     setState(() => _isManualRefreshing = true);
-    unawaited(triggerLocalToolbarIncrementalRefresh(context, source: '手机首页'));
+    unawaited(triggerLocalToolbarIncrementalRefresh(context, source: '手机首页', syncCloudFirst: true));
     try {
       final librariesProvider = context.read<LibrariesProvider>();
       final discover = _discover;
@@ -681,7 +681,9 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
                           color: tTokens.surfaceElevated,
                           borderRadius: BorderRadius.circular(18),
                         ),
-                        child: Center(child: AppIcon(Symbols.play_arrow_rounded, size: 40, fill: 1, color: tTokens.accent)),
+                        child: Center(
+                          child: AppIcon(Symbols.play_arrow_rounded, size: 40, fill: 1, color: tTokens.accent),
+                        ),
                       ),
                     ),
                   ),
@@ -712,10 +714,7 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
                           borderRadius: BorderRadius.circular(999),
                           border: Border.all(color: tTokens.outline),
                         ),
-                        child: Text(
-                          label,
-                          style: theme.textTheme.labelSmall?.copyWith(color: tTokens.textMuted),
-                        ),
+                        child: Text(label, style: theme.textTheme.labelSmall?.copyWith(color: tTokens.textMuted)),
                       ),
                   ],
                 ),
@@ -1055,12 +1054,7 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
                     width: 44,
                     height: 44,
                     child: Center(
-                      child: AppIcon(
-                        Symbols.play_arrow_rounded,
-                        fill: 1,
-                        size: 25,
-                        color: theme.colorScheme.onPrimary,
-                      ),
+                      child: AppIcon(Symbols.play_arrow_rounded, fill: 1, size: 25, color: theme.colorScheme.onPrimary),
                     ),
                   ),
                 ),

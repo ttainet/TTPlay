@@ -163,6 +163,7 @@ extension _MediaSync on MemberLibrarySync {
         doc.sources.length,
       ],
     );
+    await MemberScanStateStore(db).syncKnownFilesForDocument(scope: scope, mediaId: doc.id, sources: doc.sources);
     final docSourceAdded = (payload['source_added_at'] as num?)?.toInt();
     if (docSourceAdded != null) {
       await db.customStatement(

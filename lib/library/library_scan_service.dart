@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:clock/clock.dart';
+import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/foundation.dart';
 
 import '../library_cloud/cloud_mount_mirror.dart';
@@ -13,6 +14,7 @@ import '../utils/app_logger.dart';
 import '../utils/quark_scan_log.dart';
 import 'library_repository.dart';
 import 'library_scanner.dart';
+import 'member_scan_state_store.dart';
 
 class LibraryScrapeOutcome {
   const LibraryScrapeOutcome({this.note, this.hasChanges = false});
@@ -105,11 +107,13 @@ class LibraryScanService extends ChangeNotifier {
     this.onCatalogChanged,
     this.onScopedCatalogChanged,
     this.isLocalLibraryWritable,
+    this.backgroundIntervalProvider,
   }) : _libraryScanner = scanner,
        _mountManager = mounts;
 
   final LibraryScrapeFunction? scrape;
   final bool Function()? isLocalLibraryWritable;
+  final Duration Function()? backgroundIntervalProvider;
 
   bool get _canWriteLocalLibrary => isLocalLibraryWritable?.call() ?? true;
 
@@ -187,7 +191,8 @@ class LibraryScanService extends ChangeNotifier {
   ({LibraryUpdateMode mode, String message})? _updateError;
   bool _checkingAutomatic = false;
   DateTime? _automaticPausedUntil;
-  final _automaticFailures = <String, ({int attempts, DateTime retryAt, String? rejectedCookie})>{};
+  final _automaticFailures =
+      <String, ({int attempts, DateTime retryAt, String? rejectedCookie, String? overflowCheckpoint})>{};
   final Map<int, DateTime> _lastShowJitRefresh = {};
 
   LibraryUpdate? get update => _update;
@@ -221,17 +226,18 @@ class LibraryScanService extends ChangeNotifier {
     bool force = false,
     Set<String>? allowedMountIds,
   }) async {
+    final interval = backgroundIntervalProvider?.call() ?? automaticInterval;
     final blocker = _incrementalBlocker(canRun);
     if (blocker != null) {
       if (QuarkScanLog.isManual) QuarkScanLog.event('跳过增量检查，$blocker');
-      return automaticInterval;
+      return interval;
     }
     final now = clock.now();
     final pausedUntil = _automaticPausedUntil;
     if (!force && pausedUntil != null && now.isBefore(pausedUntil)) return pausedUntil.difference(now);
     _checkingAutomatic = true;
     try {
-      var nextCheck = automaticInterval;
+      var nextCheck = interval;
       final due = <StorageMount>[];
       final mounts = (await _mountManager.registry.list()).where((m) => m.kind == StorageKind.quark).toList();
       bool local(StorageMount m) => m.canScanOnDevice && !CloudMountMirror.isCloudMountId(m.id);
@@ -260,7 +266,21 @@ class LibraryScanService extends ChangeNotifier {
           skipped('当前根目录没有可用的增量断点，需要先完成一次全量扫描');
           continue;
         }
-        final failure = _automaticFailures[mount.id];
+        var failure = _automaticFailures[mount.id];
+        if (failure != null && failure.overflowCheckpoint != null) {
+          final state = await (repository.database.select(
+            repository.database.libraryScanStates,
+          )..where((t) => t.mountId.equals(mount.id))).getSingleOrNull();
+          if (state?.quarkCheckpoint == failure.overflowCheckpoint) {
+            if (!force) {
+              skipped('变更过多，等待电脑端全量扫描重置基线');
+              continue;
+            }
+          } else {
+            _automaticFailures.remove(mount.id);
+            failure = null;
+          }
+        }
         if (failure != null && failure.rejectedCookie == cookie) {
           skipped('上次鉴权失败，等待更新登录凭据');
           continue;
@@ -270,8 +290,8 @@ class LibraryScanService extends ChangeNotifier {
           continue;
         }
         final elapsed = now.difference(lastScan);
-        if (!force && !elapsed.isNegative && elapsed < automaticInterval) {
-          final remaining = automaticInterval - elapsed;
+        if (!force && !elapsed.isNegative && elapsed < interval) {
+          final remaining = interval - elapsed;
           if (remaining < nextCheck) nextCheck = remaining;
           continue;
         }
@@ -457,6 +477,8 @@ class LibraryScanService extends ChangeNotifier {
       };
     }
 
+    var sharedStateAdvanced = false;
+    final scanResults = <String, ({StorageMount mount, ScanResult result})>{};
     try {
       await _scrapeRun;
       final updateStartedAt = clock.now().millisecondsSinceEpoch;
@@ -486,7 +508,10 @@ class LibraryScanService extends ChangeNotifier {
           mode: mode,
           onPendingVideosAdded: mode == LibraryUpdateMode.full ? triggerStreamingScrape : null,
         );
-        if (result != null && !result.cancelled) job.scrapingMounts.add(current.id);
+        if (result != null && !result.cancelled) {
+          job.scrapingMounts.add(current.id);
+          scanResults[current.id] = (mount: current, result: result);
+        }
       }
       job.scanning = false;
       await streamingScrape;
@@ -504,6 +529,13 @@ class LibraryScanService extends ChangeNotifier {
           silent: job.isBackground,
         );
       }
+      if (!job.cancel.isCancelled) {
+        for (final entry in scanResults.values) {
+          if (await _finalizeQuarkSharedState(entry.mount, entry.result, isFull: mode == LibraryUpdateMode.full)) {
+            sharedStateAdvanced = true;
+          }
+        }
+      }
       return true;
     } catch (error) {
       job._error ??= '$error';
@@ -511,7 +543,7 @@ class LibraryScanService extends ChangeNotifier {
     } finally {
       job.scanning = false;
       await streamingScrape;
-      if (job._hasScrapeChanges && activeMounts.isNotEmpty) {
+      if ((job._hasScrapeChanges || sharedStateAdvanced) && activeMounts.isNotEmpty) {
         _emitCatalogChanged(activeMounts);
       }
       job.scraping = false;
@@ -581,8 +613,88 @@ class LibraryScanService extends ChangeNotifier {
         );
       },
     );
-    if (result != null && !result.cancelled) unawaited(scrapeLibrary());
+    if (result != null && !result.cancelled) {
+      if (scrape != null) {
+        unawaited(
+          scrapeLibrary().whenComplete(() async {
+            if (!_disposed && await _finalizeQuarkSharedState(mount, result, isFull: true)) {
+              _emitCatalogChanged({mount.id});
+            }
+          }),
+        );
+      } else if (await _finalizeQuarkSharedState(mount, result, isFull: true)) {
+        _emitCatalogChanged({mount.id});
+      }
+    }
     return result;
+  }
+
+  Future<bool> _finalizeQuarkSharedState(StorageMount mount, ScanResult result, {required bool isFull}) async {
+    if (_disposed ||
+        mount.kind != StorageKind.quark ||
+        !supportsIncremental(mount) ||
+        result.newWatermark == null ||
+        result.rootFolderId == null) {
+      return false;
+    }
+    final db = repository.database;
+    final store = MemberScanStateStore(db);
+    if (isFull) {
+      final hasPending =
+          (await db
+                  .customSelect(
+                    "SELECT 1 FROM library_files WHERE mount_id=? AND role='video' AND match_state='pending' LIMIT 1",
+                    variables: [Variable.withString(mount.id)],
+                  )
+                  .get())
+              .isNotEmpty;
+      if (hasPending) return false;
+      await store.recordFullScanBaseline(
+        mountId: mount.id,
+        rootFolderId: result.rootFolderId!,
+        watermark: result.newWatermark!,
+        autoIncremental: mount.configBool(MountKeys.autoIncrementalScan),
+      );
+      return true;
+    }
+
+    final recordedIds = result.recordedFileIds;
+    int? unmatchedFloor;
+    if (recordedIds.isNotEmpty) {
+      for (var i = 0; i < recordedIds.length; i += 500) {
+        final chunk = recordedIds.sublist(i, (i + 500).clamp(0, recordedIds.length));
+        final rows = await (db.select(db.libraryFiles)..where((t) => t.id.isIn(chunk))).get();
+        for (final row in rows) {
+          if (row.matchState == LibraryMatchStates.pending) {
+            return false;
+          }
+          if (row.matchState == LibraryMatchStates.unmatched) {
+            final ts = row.modifiedAt;
+            if (ts != null && ts > 0 && (unmatchedFloor == null || ts < unmatchedFloor)) {
+              unmatchedFloor = ts;
+            }
+          }
+        }
+      }
+    }
+    var safeSharedWatermark = result.newWatermark!;
+    if (unmatchedFloor != null && unmatchedFloor > 0) {
+      final capped = unmatchedFloor - 1;
+      if (capped < safeSharedWatermark) {
+        safeSharedWatermark = capped;
+      }
+      final prev = result.previousWatermark;
+      if (prev != null && safeSharedWatermark < prev) {
+        safeSharedWatermark = prev;
+      }
+    }
+    await store.recordIncrementalWatermark(
+      mountId: mount.id,
+      rootFolderId: result.rootFolderId!,
+      localWatermark: result.newWatermark!,
+      safeSharedWatermark: safeSharedWatermark,
+    );
+    return safeSharedWatermark > (result.previousWatermark ?? -1);
   }
 
   /// Refreshes the directories holding episodes of [itemId] (a show or season)
@@ -724,6 +836,13 @@ class LibraryScanService extends ChangeNotifier {
       }
       LibraryScanner.logFailure(mount, e);
       if (mount.kind == StorageKind.quark) {
+        String? overflowCheckpoint;
+        if (e is QuarkIncrementalOverflowException && mount.id.startsWith('member:')) {
+          final state = await (repository.database.select(
+            repository.database.libraryScanStates,
+          )..where((t) => t.mountId.equals(mount.id))).getSingleOrNull();
+          overflowCheckpoint = state?.quarkCheckpoint;
+        }
         final attempts = ((_automaticFailures[mount.id]?.attempts ?? 0) + 1).clamp(1, 4);
         _automaticFailures[mount.id] = (
           attempts: attempts,
@@ -731,6 +850,7 @@ class LibraryScanService extends ChangeNotifier {
           rejectedCookie: e is StorageException && e.kind == StorageErrorKind.unauthorized
               ? mount.secret(MountKeys.secretCookie)
               : null,
+          overflowCheckpoint: overflowCheckpoint,
         );
         if (silent) {
           final kind = e is StorageException ? e.kind.name : e.runtimeType.toString();

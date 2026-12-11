@@ -127,7 +127,7 @@ func (s *Service) MergeAccountLibrary(p *account.Principal, items []LibraryRecor
 	}
 	for _, v := range items {
 		switch v.Kind {
-		case "mount", "range", "folder", "credential", "media", "iptv", "connection":
+		case "mount", "range", "folder", "credential", "media", "iptv", "connection", "scan_state":
 		default:
 			return nil, ErrInvalidInput
 		}

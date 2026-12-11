@@ -174,7 +174,12 @@ class TtplaySessionBinder extends ChangeNotifier {
   Timer? _postScanSyncTimer1;
   Timer? _postScanSyncTimer2;
   Timer? _memberSyncTimer;
+  Timer? _catalogSyncDebounceTimer;
+  Timer? _queuedResyncTimer;
+  bool _resyncPending = false;
   static const Duration _memberSyncInterval = Duration(minutes: 1);
+
+  DateTime? get lastRemoteScanStateAt => _memberLibrary?.lastRemoteScanStateAt;
 
   TtplayApiClient? get activeApiClient => _apiClient;
   TtplayAdminService? get adminService =>
@@ -449,9 +454,16 @@ class TtplaySessionBinder extends ChangeNotifier {
   /// Triggers a cloud-to-local snapshot or incremental projection sync for the
   /// active `media_library` v1 session, mounts any decrypted cloud Emby /
   /// Jellyfin servers directly, and refreshes [localLibraryClient].
-  Future<CloudSyncResult?> syncCloudProjection({bool full = false, bool refreshConfig = false}) {
+  Future<CloudSyncResult?> syncCloudProjection({
+    bool full = false,
+    bool refreshConfig = false,
+    bool queueIfBusy = false,
+  }) {
     final current = _activeSync;
-    if (current != null) return current;
+    if (current != null) {
+      if (queueIfBusy) _resyncPending = true;
+      return current;
+    }
     final engine = _cloudProjectionEngine;
     if (_disposed || engine == null) return Future.value(null);
     final boundToken = sessionController.selfHostedSession?.accessToken;
@@ -490,7 +502,17 @@ class TtplaySessionBinder extends ChangeNotifier {
         .whenComplete(() {
           if (identical(_cloudProjectionEngine, engine)) {
             _activeSync = null;
-            if (!_disposed) notifyListeners();
+            if (!_disposed) {
+              notifyListeners();
+              if (_resyncPending) {
+                _resyncPending = false;
+                _queuedResyncTimer?.cancel();
+                _queuedResyncTimer = Timer(const Duration(milliseconds: 200), () {
+                  _queuedResyncTimer = null;
+                  unawaited(_triggerSafeIncrementalProjection());
+                });
+              }
+            }
           }
         });
     _activeSync = future;
@@ -623,6 +645,19 @@ class TtplaySessionBinder extends ChangeNotifier {
     _postScanSyncTimer2 = null;
     _memberSyncTimer?.cancel();
     _memberSyncTimer = null;
+    _catalogSyncDebounceTimer?.cancel();
+    _catalogSyncDebounceTimer = null;
+    _queuedResyncTimer?.cancel();
+    _queuedResyncTimer = null;
+  }
+
+  void scheduleCatalogSync({Duration delay = const Duration(seconds: 2)}) {
+    if (_disposed || _cloudProjectionEngine == null) return;
+    _catalogSyncDebounceTimer?.cancel();
+    _catalogSyncDebounceTimer = Timer(delay, () {
+      _catalogSyncDebounceTimer = null;
+      unawaited(_triggerSafeIncrementalProjection(queueIfBusy: true));
+    });
   }
 
   void _startMemberSyncTimer() {
@@ -633,10 +668,10 @@ class TtplaySessionBinder extends ChangeNotifier {
     });
   }
 
-  Future<void> _triggerSafeIncrementalProjection() async {
+  Future<void> _triggerSafeIncrementalProjection({bool queueIfBusy = false}) async {
     if (_disposed || _cloudProjectionEngine == null) return;
     try {
-      await syncCloudProjection(full: false);
+      await syncCloudProjection(full: false, queueIfBusy: queueIfBusy);
     } catch (e) {
       appLogger.d('Background cloud projection sync skipped: $e');
       if (!_disposed) {
@@ -744,7 +779,7 @@ class TtplaySessionBinder extends ChangeNotifier {
           unawaited(_refreshProjectedLibrary());
         }
       },
-      onMemberLibraryChanged: () => unawaited(_triggerSafeIncrementalProjection()),
+      onMemberLibraryChanged: () => unawaited(_triggerSafeIncrementalProjection(queueIfBusy: true)),
       onUserDataUpdated: () {
         if (!_disposed) {
           _notifyLocalLibraryMutated();
@@ -824,6 +859,7 @@ class TtplaySessionBinder extends ChangeNotifier {
     _lastCompletedSync = null;
     _hasInitialConfigRefresh = false;
     _awaitingSync = 0;
+    _resyncPending = false;
     final primaryRegistered = _primaryClient != null && serverManager.isSelfHostedServer(_primaryClient!.serverId);
     final staleApi = _apiClient;
     _cancelCloudSyncTimers();

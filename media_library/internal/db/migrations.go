@@ -45,6 +45,48 @@ func ensureColumnTx(tx *sql.Tx, table, column, alterStmt string) error {
 	return err
 }
 
+func migrateAccountLibraryScanStateTx(tx *sql.Tx) error {
+	var createSQL string
+	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='account_library_records'`).Scan(&createSQL); err != nil {
+		return err
+	}
+	if strings.Contains(createSQL, "'scan_state'") {
+		return nil
+	}
+	if _, err := tx.Exec(`CREATE TABLE account_library_records_v16 (
+		revision INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection','scan_state')),
+		entity_key TEXT NOT NULL,
+		digest TEXT NOT NULL,
+		source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count>=0),
+		ciphertext TEXT NOT NULL,
+		deleted INTEGER NOT NULL CHECK(kind <> 'media' OR deleted=0),
+		updated_at INTEGER NOT NULL DEFAULT 0,
+		updated_by_device_id TEXT NOT NULL DEFAULT '',
+		UNIQUE(account_id, kind, entity_key)
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO account_library_records_v16 (revision, account_id, kind, entity_key, digest, source_count, ciphertext, deleted, updated_at, updated_by_device_id)
+		SELECT revision, account_id, kind, entity_key, digest, source_count, ciphertext, deleted, updated_at, updated_by_device_id FROM account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE account_library_records_v16 RENAME TO account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX idx_account_library_delta ON account_library_records(account_id,revision)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX idx_account_library_updated ON account_library_records(account_id, updated_at DESC)`); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) runMigrations() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -59,13 +101,27 @@ func (s *Store) runMigrations() error {
 		return err
 	}
 	switch version {
+	case 16:
+		return tx.Commit()
 	case 15:
+		if err = migrateAccountLibraryScanStateTx(tx); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
+			return err
+		}
 		return tx.Commit()
 	case 14:
 		if _, err = tx.Exec(crashSchema); err != nil {
 			return err
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (15,'crash_reports_and_symbols',?)", s.NowMs()); err != nil {
+			return err
+		}
+		if err = migrateAccountLibraryScanStateTx(tx); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -80,6 +136,12 @@ func (s *Store) runMigrations() error {
 			return err
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (15,'crash_reports_and_symbols',?)", s.NowMs()); err != nil {
+			return err
+		}
+		if err = migrateAccountLibraryScanStateTx(tx); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -129,6 +191,12 @@ func (s *Store) runMigrations() error {
 		return err
 	}
 	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (15,'crash_reports_and_symbols',?)", s.NowMs()); err != nil {
+		return err
+	}
+	if err = migrateAccountLibraryScanStateTx(tx); err != nil {
+		return err
+	}
+	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
 		return err
 	}
 	return tx.Commit()

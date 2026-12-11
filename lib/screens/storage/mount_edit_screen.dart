@@ -379,6 +379,9 @@ class _MountEditScreenState extends State<MountEditScreen> {
         error = t.storage.duplicateMount(name: duplicate.displayName);
       } else if (_onlyQuarkOptionsChanged(mount)) {
         await manager.saveQuarkOptions(mount.id, autoIncrementalScan: _autoIncrementalScan);
+        if (binder != null) {
+          unawaited(binder.syncCloudProjection().catchError((Object _) => null));
+        }
       } else {
         final resolved = await _probeOnSave(manager, mount);
         await scans.cancelAndAwaitMount(mount.id);

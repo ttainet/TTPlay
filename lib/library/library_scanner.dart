@@ -13,6 +13,11 @@ import '../utils/quark_scan_log.dart';
 import 'library_repository.dart';
 import 'media_classifier.dart';
 import 'media_name_parser.dart';
+import 'member_scan_state_store.dart';
+
+class QuarkIncrementalOverflowException extends StorageException {
+  const QuarkIncrementalOverflowException() : super(StorageErrorKind.other, 'Quark: full scan required after 50 pages');
+}
 
 /// Lets a running scan be stopped between directories.
 class ScanCancelToken {
@@ -32,7 +37,17 @@ class ScanProgress {
 }
 
 class ScanResult {
-  const ScanResult({required this.videos, required this.cancelled, this.hasChanges = true, this.touchedDirectories});
+  const ScanResult({
+    required this.videos,
+    required this.cancelled,
+    this.hasChanges = true,
+    this.touchedDirectories,
+    this.scanId,
+    this.previousWatermark,
+    this.newWatermark,
+    this.rootFolderId,
+    this.recordedFileIds = const [],
+  });
 
   /// Videos seen by this run.
   final int videos;
@@ -44,6 +59,12 @@ class ScanResult {
 
   /// Directories updated during an incremental scan.
   final Set<String>? touchedDirectories;
+
+  final int? scanId;
+  final int? previousWatermark;
+  final int? newWatermark;
+  final String? rootFolderId;
+  final List<int> recordedFileIds;
 }
 
 /// Walks a mount, records what it finds in the library tables, and files each
@@ -199,7 +220,13 @@ class LibraryScanner {
               : Value('${quark.rootFolderId}:$watermark'),
         ),
       );
-      return ScanResult(videos: videos, cancelled: false);
+      return ScanResult(
+        videos: videos,
+        cancelled: false,
+        scanId: run.scanId,
+        newWatermark: watermark,
+        rootFolderId: quark?.rootFolderId,
+      );
     });
   }
 
@@ -227,6 +254,8 @@ class LibraryScanner {
               .get())
         file.remoteId!: file,
     };
+    final scanStateStore = MemberScanStateStore(_db);
+    final knownCloudByRemoteId = await scanStateStore.knownFilesByRemoteId(mount.id);
     final changed = <String, ({StorageEntry entry, String parentId, int updatedAt})>{};
     var latest = watermark;
     var pages = 0, returned = 0;
@@ -257,6 +286,16 @@ class LibraryScanner {
             mount.isFileAllowed(known.path)) {
           continue;
         }
+        if (known == null) {
+          final knownCloud = knownCloudByRemoteId[row.entry.id];
+          if (knownCloud != null &&
+              knownCloud.mtime == row.updatedAt &&
+              StoragePath.name(knownCloud.path) == row.entry.name &&
+              (row.entry.size == null || knownCloud.size == row.entry.size) &&
+              mount.isFileAllowed(knownCloud.path)) {
+            continue;
+          }
+        }
         changed.putIfAbsent(row.entry.id!, () => row);
       }
       onProgress?.call(ScanProgress(directoriesDone: 0, filesSeen: changed.length, currentPath: StoragePath.root));
@@ -264,7 +303,7 @@ class LibraryScanner {
           (lastFileTimestamp != null && lastFileTimestamp < threshold)) {
         break;
       }
-      if (page == 50) throw const StorageException(StorageErrorKind.other, 'Quark: full scan required after 50 pages');
+      if (page == 50) throw const QuarkIncrementalOverflowException();
     }
 
     final directories = <String, String>{};
@@ -278,6 +317,16 @@ class LibraryScanner {
       final path = StoragePath.join(parent, row.entry.name);
       if (!mount.isFileAllowed(path) || directories.containsKey(row.parentId)) continue;
       final existing = await _fileAt(mount.id, path);
+      if (existing == null) {
+        final knownCloud = knownCloudByRemoteId[row.entry.id];
+        final normPath = StoragePath.normalize(path);
+        if (knownCloud != null &&
+            knownCloud.path == normPath &&
+            knownCloud.mtime == row.updatedAt &&
+            (row.entry.size == null || knownCloud.size == row.entry.size)) {
+          continue;
+        }
+      }
       if (existing?.remoteId != row.entry.id || existing?.modifiedAt != row.updatedAt) {
         directories[row.parentId] = parent;
       }
@@ -292,17 +341,66 @@ class LibraryScanner {
       onProgress?.call(ScanProgress(directoriesDone: listings.length, filesSeen: changed.length, currentPath: path));
     }
 
+    final skipKnownCloudByDir = <String, Set<String>>{};
+    final inheritedShowByDir = <String, String?>{};
+    if (listings.isNotEmpty) {
+      for (final MapEntry(key: dirPath, value: dirFiles) in listings.entries) {
+        final cloudInDir = await scanStateStore.knownFilesInDirectory(mount.id, dirPath);
+        if (cloudInDir.isEmpty) continue;
+        final localInDir = await _directFilesIn(mount.id, dirPath);
+        final localRemoteIds = {
+          for (final f in localInDir)
+            if (f.remoteId != null) f.remoteId!,
+        };
+        final cloudByRemote = <String, MemberKnownFile>{
+          for (final c in cloudInDir)
+            if (c.remoteId != null) c.remoteId!: c,
+        };
+        final skipIds = <String>{};
+        for (final entry in dirFiles) {
+          final rid = entry.id;
+          if (rid == null || localRemoteIds.contains(rid)) continue;
+          final cloud = cloudByRemote[rid];
+          if (cloud == null) continue;
+          if (cloud.path == StoragePath.normalize(entry.path) &&
+              cloud.mtime == entry.modifiedAt?.millisecondsSinceEpoch &&
+              (entry.size == null || cloud.size == entry.size)) {
+            skipIds.add(rid);
+          }
+        }
+        if (skipIds.isNotEmpty) skipKnownCloudByDir[dirPath] = skipIds;
+
+        final showMediaIds = {
+          for (final c in cloudInDir)
+            if (c.mediaId.contains(':show:') && !c.mediaId.startsWith('nfo:')) c.mediaId,
+        };
+        if (showMediaIds.length == 1 && cloudInDir.every((c) => c.mediaId == showMediaIds.single)) {
+          inheritedShowByDir[dirPath] = showMediaIds.single;
+        }
+      }
+    }
+
     // Fetch all pages and resolve all folders before changing the library.
     // Rolling back this transaction also rolls back the checkpoint.
     try {
       final result = await _db.transaction(() async {
         _checkIncrementalCancellation(cancel);
         var videos = 0;
+        final recordedFileIds = <int>[];
         for (final directory in listings.entries) {
           _checkIncrementalCancellation(cancel);
-          videos += (await _recordDirectory(mount, directory.key, directory.value, state!.scanId)).videos;
+          final recorded = await _recordDirectory(
+            mount,
+            directory.key,
+            directory.value,
+            state!.scanId,
+            skipKnownCloudRemoteIds: skipKnownCloudByDir[directory.key] ?? const {},
+            inheritedShowMediaId: inheritedShowByDir[directory.key],
+          );
+          videos += recorded.videos;
+          recordedFileIds.addAll(recorded.recordedFileIds);
         }
-        if (listings.isNotEmpty) {
+        if (recordedFileIds.isNotEmpty) {
           await _repo.initializeSourceAddedTimes(mount.id, scanId: state!.scanId);
         }
         _checkIncrementalCancellation(cancel);
@@ -313,11 +411,17 @@ class LibraryScanner {
           ),
         );
         _checkIncrementalCancellation(cancel);
+        final hasChanges = recordedFileIds.isNotEmpty;
         return ScanResult(
           videos: videos,
           cancelled: false,
-          hasChanges: listings.isNotEmpty,
-          touchedDirectories: listings.keys.toSet(),
+          hasChanges: hasChanges,
+          touchedDirectories: hasChanges ? listings.keys.toSet() : null,
+          scanId: state!.scanId,
+          previousWatermark: watermark,
+          newWatermark: latest,
+          rootFolderId: driver.rootFolderId,
+          recordedFileIds: recordedFileIds,
         );
       });
       QuarkScanLog.event(
@@ -473,12 +577,14 @@ class LibraryScanner {
 
   /// Records the files of one directory. Returns the number of videos and whether
   /// any video was newly filed as pending metadata lookup.
-  Future<({int videos, bool addedPending})> _recordDirectory(
+  Future<({int videos, bool addedPending, List<int> recordedFileIds})> _recordDirectory(
     StorageMount mount,
     String directory,
     List<StorageEntry> files,
-    int scanId,
-  ) async {
+    int scanId, {
+    Set<String> skipKnownCloudRemoteIds = const {},
+    String? inheritedShowMediaId,
+  }) async {
     final videos = <StorageEntry>[];
     final others = <(StorageEntry, String)>[];
     for (final file in files) {
@@ -491,7 +597,7 @@ class LibraryScanner {
         others.add((file, LibraryFileRoles.artwork));
       }
     }
-    if (videos.isEmpty && others.isEmpty) return (videos: 0, addedPending: false);
+    if (videos.isEmpty && others.isEmpty) return (videos: 0, addedPending: false, recordedFileIds: const <int>[]);
 
     final folders = [
       for (final segment in StoragePath.segments(directory).reversed.take(3)) MediaNameParser.parseFolder(segment),
@@ -500,10 +606,15 @@ class LibraryScanner {
     final numbered = parsed.values.where((p) => p.episode != null || p.looseEpisode != null).length;
 
     var anyPendingAdded = false;
+    var recordedCount = 0;
+    final recordedFileIds = <int>[];
     await _db.transaction(() async {
       final videoIds = <String, int>{};
       final touchedLeafIds = <int>{};
       for (final video in videos) {
+        if (video.id != null && skipKnownCloudRemoteIds.contains(video.id)) {
+          continue;
+        }
         final name = parsed[video.path]!;
         final classified = MediaClassifier.classify(file: name, folders: folders, numberedSiblings: numbered);
         final previous = await _prepareFile(mount, video);
@@ -520,10 +631,25 @@ class LibraryScanner {
           versionLabel: classified.versionLabel,
         );
         videoIds[video.path] = id;
+        recordedFileIds.add(id);
+        recordedCount++;
         if (previous == null) {
           final restored = await _repo.getFile(id);
           if (restored case LibraryFileRow(matchState: LibraryMatchStates.matched, itemId: final restoredItem?)) {
             touchedLeafIds.add(restoredItem);
+            continue;
+          }
+          if (inheritedShowMediaId != null &&
+              classified.kind == LibraryKinds.episode &&
+              classified.season != null &&
+              classified.episode != null) {
+            final attachedId = await _attachEpisodeToKnownShow(
+              fileId: id,
+              showMediaId: inheritedShowMediaId,
+              season: classified.season!,
+              episode: classified.episode!,
+            );
+            touchedLeafIds.add(attachedId);
             continue;
           }
         }
@@ -538,6 +664,9 @@ class LibraryScanner {
       }
 
       for (final (:subtitle, :owner, :language) in matchSubtitles(files)) {
+        if (skipKnownCloudRemoteIds.isNotEmpty && videoIds[owner.path] == null) {
+          continue;
+        }
         await _prepareFile(mount, subtitle);
         await _repo.upsertFile(
           mountId: mount.id,
@@ -552,24 +681,127 @@ class LibraryScanner {
         );
       }
 
-      for (final (file, role) in others) {
-        await _prepareFile(mount, file);
-        await _repo.upsertFile(
-          mountId: mount.id,
-          path: file.path,
-          role: role,
-          scanId: scanId,
-          remoteId: file.id,
-          size: file.size,
-          modifiedAt: file.modifiedAt?.millisecondsSinceEpoch,
-        );
+      if (recordedCount > 0 || skipKnownCloudRemoteIds.isEmpty) {
+        for (final (file, role) in others) {
+          await _prepareFile(mount, file);
+          await _repo.upsertFile(
+            mountId: mount.id,
+            path: file.path,
+            role: role,
+            scanId: scanId,
+            remoteId: file.id,
+            size: file.size,
+            modifiedAt: file.modifiedAt?.millisecondsSinceEpoch,
+          );
+        }
       }
 
       if (touchedLeafIds.isNotEmpty) {
         await _repo.refreshSourceAddedTimesForLeaves(touchedLeafIds);
       }
     });
-    return (videos: videos.length, addedPending: anyPendingAdded);
+    return (videos: recordedCount, addedPending: anyPendingAdded, recordedFileIds: recordedFileIds);
+  }
+
+  Future<int> _attachEpisodeToKnownShow({
+    required int fileId,
+    required String showMediaId,
+    required int season,
+    required int episode,
+  }) async {
+    Future<int> ensureAnchor(
+      String workKey,
+      String kind,
+      String title,
+      String shelf, {
+      int? parentId,
+      int? showId,
+      int? seasonNumber,
+      int? episodeNumber,
+    }) async {
+      final existing = await (_db.select(_db.libraryItems)..where((t) => t.workKey.equals(workKey))).getSingleOrNull();
+      if (existing != null) {
+        if (existing.libraryType == LibraryTypes.pending && shelf != LibraryTypes.pending) {
+          await (_db.update(
+            _db.libraryItems,
+          )..where((t) => t.id.equals(existing.id))).write(LibraryItemsCompanion(libraryType: Value(shelf)));
+        }
+        return existing.id;
+      }
+      final parts = workKey.split(':');
+      final provider = kind == LibraryKinds.show ? parts.first : null;
+      final external = kind == LibraryKinds.show ? parts.last : null;
+      final now = _now();
+      final insertedId = await _repo.insertItem(
+        LibraryItemsCompanion.insert(
+          workKey: Value(workKey),
+          kind: kind,
+          libraryType: shelf,
+          title: title,
+          sortTitle: LibraryRepository.sortTitleFor(title),
+          parentId: Value(parentId),
+          showId: Value(showId),
+          seasonNumber: Value(seasonNumber),
+          episodeNumber: Value(episodeNumber),
+          tmdbId: Value(provider == 'tmdb' ? external : null),
+          bangumiId: Value(provider == 'bangumi' ? external : null),
+          doubanId: Value(provider == 'douban' ? external : null),
+          imdbId: Value(provider == 'imdb' ? external : null),
+          tvdbId: Value(provider == 'tvdb' ? external : null),
+          metadataSource: Value(provider),
+          scrapedAt: Value(now),
+          addedAt: now,
+          updatedAt: now,
+        ),
+      );
+      await _db.customStatement('INSERT OR IGNORE INTO cloud_catalog_items VALUES(?)', [insertedId]);
+      return insertedId;
+    }
+
+    var shelf = LibraryTypes.show;
+    final docRow = await _db
+        .customSelect(
+          "SELECT library_type FROM library_items WHERE scope=COALESCE((SELECT scope FROM member_sync_active WHERE singleton=1),'guest') AND media_id=?",
+          variables: [Variable.withString(showMediaId)],
+        )
+        .getSingleOrNull();
+    final docShelf = docRow?.readNullable<String>('library_type');
+    if (docShelf != null && docShelf.isNotEmpty && docShelf != LibraryTypes.pending) {
+      shelf = docShelf;
+    }
+
+    final showId = await ensureAnchor(showMediaId, LibraryKinds.show, showMediaId, shelf);
+    final seasonId = await ensureAnchor(
+      '$showMediaId:s$season',
+      LibraryKinds.season,
+      season == 0 ? 'Specials' : 'Season $season',
+      shelf,
+      parentId: showId,
+      showId: showId,
+      seasonNumber: season,
+    );
+    final episodeId = await ensureAnchor(
+      '$showMediaId:s$season:e$episode',
+      LibraryKinds.episode,
+      'Episode $episode',
+      shelf,
+      parentId: seasonId,
+      showId: showId,
+      seasonNumber: season,
+      episodeNumber: episode,
+    );
+
+    await _repo.updateFile(
+      fileId,
+      LibraryFilesCompanion(
+        itemId: Value(episodeId),
+        workKey: Value(showMediaId),
+        matchState: const Value(LibraryMatchStates.matched),
+        syncSeasonNumber: Value(season),
+        syncEpisodeNumber: Value(episode),
+      ),
+    );
+    return episodeId;
   }
 
   /// Bumped whenever parsing or classification changes in a way that files

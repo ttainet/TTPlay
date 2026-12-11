@@ -15,7 +15,13 @@ import (
 	"time"
 	"ttplay/media_library/internal/account"
 	"ttplay/media_library/internal/db"
+	"ttplay/media_library/internal/events"
+	"ttplay/media_library/internal/library"
+	"ttplay/media_library/internal/metadata"
+	"ttplay/media_library/internal/platform"
+	"ttplay/media_library/internal/security"
 	"ttplay/media_library/internal/userdata"
+	"ttplay/media_library/internal/vault"
 )
 
 func TestAccountLibraryIsolationAndRetry(t *testing.T) {
@@ -244,6 +250,90 @@ func TestAccountLibraryConfigScope(t *testing.T) {
 	}
 }
 
+func TestAccountLibraryScanState(t *testing.T) {
+	srv, _, _ := newTestAPIServer(t, "")
+	tokA, _, _ := mustRegisterAndLoginDevice(t, srv, "scan_state_a", db.DeviceClassDesktop, "10.1.2.1:4000", true)
+	tokB, _, _ := mustRegisterAndLoginDevice(t, srv, "scan_state_b", db.DeviceClassDesktop, "10.1.2.2:4000", true)
+
+	cipher1 := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cipher2 := base64.StdEncoding.EncodeToString(make([]byte, 40))
+	key := strings.Repeat("a", 64)
+	digest1 := strings.Repeat("b", 64)
+	digest2 := strings.Repeat("c", 64)
+
+	// 1. Create initial scan_state record
+	res1 := doJSONReq(srv, http.MethodPost, "/api/v1/account/library", tokA, "", nil, map[string]any{
+		"items": []userdata.LibraryRecord{{
+			Kind:       "scan_state",
+			Key:        key,
+			Digest:     digest1,
+			Ciphertext: cipher1,
+		}},
+	})
+	if res1.Code != http.StatusOK {
+		t.Fatalf("initial post status=%d body=%s", res1.Code, res1.Body.String())
+	}
+	var out1 struct{ Acks []userdata.LibraryAck }
+	if err := json.Unmarshal(res1.Body.Bytes(), &out1); err != nil || len(out1.Acks) != 1 || !out1.Acks[0].Applied {
+		t.Fatalf("unexpected ack1: %v body=%s", err, res1.Body.String())
+	}
+	rev1 := out1.Acks[0].Revision
+
+	// 2. Stale revision must be rejected (applied=false)
+	staleRes := doJSONReq(srv, http.MethodPost, "/api/v1/account/library", tokA, "", nil, map[string]any{
+		"items": []userdata.LibraryRecord{{
+			Kind:       "scan_state",
+			Key:        key,
+			Digest:     digest2,
+			Ciphertext: cipher2,
+			Revision:   0,
+		}},
+	})
+	var staleOut struct{ Acks []userdata.LibraryAck }
+	if staleRes.Code != http.StatusOK || json.Unmarshal(staleRes.Body.Bytes(), &staleOut) != nil || len(staleOut.Acks) != 1 || staleOut.Acks[0].Applied || staleOut.Acks[0].Revision != rev1 {
+		t.Fatalf("expected conflict ack with rev=%d, got status=%d body=%s", rev1, staleRes.Code, staleRes.Body.String())
+	}
+
+	// 3. Matching revision succeeds
+	res2 := doJSONReq(srv, http.MethodPost, "/api/v1/account/library", tokA, "", nil, map[string]any{
+		"items": []userdata.LibraryRecord{{
+			Kind:       "scan_state",
+			Key:        key,
+			Digest:     digest2,
+			Ciphertext: cipher2,
+			Revision:   rev1,
+		}},
+	})
+	var out2 struct{ Acks []userdata.LibraryAck }
+	if res2.Code != http.StatusOK || json.Unmarshal(res2.Body.Bytes(), &out2) != nil || len(out2.Acks) != 1 || !out2.Acks[0].Applied || out2.Acks[0].Revision <= rev1 {
+		t.Fatalf("expected update ack, got status=%d body=%s", res2.Code, res2.Body.String())
+	}
+	rev2 := out2.Acks[0].Revision
+
+	// 4. Returned by both scope=config and full pull
+	for _, url := range []string{"/api/v1/account/library?after=0&scope=config", "/api/v1/account/library?after=0"} {
+		getRes := doJSONReq(srv, http.MethodGet, url, tokA, "", nil, nil)
+		var getOut struct {
+			Items []userdata.LibraryRecord `json:"items"`
+		}
+		if getRes.Code != http.StatusOK || json.Unmarshal(getRes.Body.Bytes(), &getOut) != nil {
+			t.Fatalf("get %s failed: %d %s", url, getRes.Code, getRes.Body.String())
+		}
+		if len(getOut.Items) != 1 || getOut.Items[0].Kind != "scan_state" || getOut.Items[0].Key != key || getOut.Items[0].Revision != rev2 || getOut.Items[0].Digest != digest2 {
+			t.Fatalf("unexpected items from %s: %+v", url, getOut.Items)
+		}
+	}
+
+	// 5. Account B cannot see Account A's scan_state
+	otherRes := doJSONReq(srv, http.MethodGet, "/api/v1/account/library?after=0&scope=config", tokB, "", nil, nil)
+	var otherOut struct {
+		Items []userdata.LibraryRecord `json:"items"`
+	}
+	if otherRes.Code != http.StatusOK || json.Unmarshal(otherRes.Body.Bytes(), &otherOut) != nil || len(otherOut.Items) != 0 {
+		t.Fatalf("expected empty items for account B, got %d %s", otherRes.Code, otherRes.Body.String())
+	}
+}
+
 func TestAccountProgressCursorAndConflicts(t *testing.T) {
 	srv, _, _ := newTestAPIServer(t, "")
 	_, progressAccountID, _ := mustRegisterAndLoginDevice(t, srv, "progress_cursor", db.DeviceClassDesktop, "10.2.1.1:4000", true)
@@ -283,6 +373,100 @@ func TestAccountProgressCursorAndConflicts(t *testing.T) {
 }
 func TestFlutterAccountLibraryRoundTrip(t *testing.T) {
 	runFlutterAccountLibrary(t, "test/library_cloud/member_library_round_trip_test.dart")
+}
+
+func TestFlutterQuarkSharedIncrementalAcceptance(t *testing.T) {
+	flutter := os.Getenv("TTPLAY_TEST_FLUTTER")
+	if flutter == "" {
+		t.Skip("set TTPLAY_TEST_FLUTTER to the Flutter executable for the cross-client acceptance test")
+	}
+
+	dir := t.TempDir()
+	v, err := vault.Open(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore, err := db.Open(dir, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE account_library_records_v15 (
+			revision INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection')),
+			entity_key TEXT NOT NULL,
+			digest TEXT NOT NULL,
+			source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count>=0),
+			ciphertext TEXT NOT NULL,
+			deleted INTEGER NOT NULL CHECK(kind <> 'media' OR deleted=0),
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			updated_by_device_id TEXT NOT NULL DEFAULT '',
+			UNIQUE(account_id, kind, entity_key)
+		)`,
+		`DROP TABLE account_library_records`,
+		`ALTER TABLE account_library_records_v15 RENAME TO account_library_records`,
+		`CREATE INDEX idx_account_library_delta ON account_library_records(account_id,revision)`,
+		`CREATE INDEX idx_account_library_updated ON account_library_records(account_id, updated_at DESC)`,
+		`INSERT INTO accounts(id,username,password_salt,password_hash,created_at,updated_at) VALUES ('legacy-acc','legacy_user','s','h',1000,1000)`,
+		`INSERT INTO account_library_records(revision,account_id,kind,entity_key,digest,source_count,ciphertext,deleted,updated_at,updated_by_device_id) VALUES (5,'legacy-acc','media','legacy-k1','d1',1,'cipher1',0,1500,'dev-legacy')`,
+		`DELETE FROM schema_migrations WHERE version >= 16`,
+	} {
+		if _, err := seedStore.DB().Exec(stmt); err != nil {
+			_ = seedStore.Close()
+			t.Fatalf("seed legacy v15 stmt: %v", err)
+		}
+	}
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen via real db.Open to verify live v15 -> v16 migration before serving requests.
+	store, err := db.Open(dir, v)
+	if err != nil {
+		t.Fatalf("live v15->v16 reopen failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ver, err := store.SchemaVersion()
+	if err != nil || ver != 16 {
+		t.Fatalf("expected schema v16 after live reopen, got %d err=%v", ver, err)
+	}
+	var keptRev int64
+	var keptKey string
+	if err := store.ReadDB().QueryRow(`SELECT revision, entity_key FROM account_library_records WHERE account_id='legacy-acc' AND kind='media'`).Scan(&keptRev, &keptKey); err != nil || keptRev != 5 || keptKey != "legacy-k1" {
+		t.Fatalf("legacy media row not preserved across migration: rev=%d key=%q err=%v", keptRev, keptKey, err)
+	}
+
+	limiter := security.NewLoginLimiter()
+	platSvc, err := platform.NewService(store, limiter, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := platSvc.EnsureDefaultAdmin("", ""); err != nil {
+		t.Fatal(err)
+	}
+	accSvc := account.NewService(store, limiter)
+	now := time.Now()
+	platSvc.SetClock(func() time.Time { return now })
+	accSvc.SetClock(func() time.Time { return now })
+
+	metaSvc := metadata.NewService(store)
+	scraper := library.NewScraper(store, metaSvc)
+	hub := events.NewHub()
+	srv := NewServer(store, metaSvc, scraper, hub, platSvc, accSvc)
+	srv.Acc.SetClock(time.Now)
+
+	server := httptest.NewServer(srv.Mux)
+	defer server.Close()
+
+	cmd := exec.Command(flutter, "test", "--no-pub", "--reporter", "expanded", "test/library_cloud/quark_shared_incremental_acceptance_test.dart")
+	cmd.Dir = filepath.Join("..", "..", "..")
+	cmd.Env = append(os.Environ(), "TTPLAY_TEST_MEMBER_SERVER="+server.URL)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestFlutterAccountLibraryScale(t *testing.T) {

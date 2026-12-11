@@ -143,43 +143,48 @@ class CloudProjectionSyncClient {
 
   /// Opens the `/api/v1/events` SSE stream and yields parsed [CloudSseEvent]s.
   Stream<CloudSseEvent> watchEvents() async* {
-    final streamed = await api.openEventStream('/api/v1/events');
-    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-      throw CloudApiException(
-        statusCode: streamed.statusCode,
-        errorCode: 'sse_failed',
-        message: 'SSE connection failed (${streamed.statusCode})',
-      );
-    }
+    try {
+      final streamed = await api.openEventStream('/api/v1/events');
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        throw CloudApiException(
+          statusCode: streamed.statusCode,
+          errorCode: 'sse_failed',
+          message: 'SSE connection failed (${streamed.statusCode})',
+        );
+      }
 
-    var currentId = '';
-    var currentEvent = 'message';
-    final dataLines = <String>[];
+      var currentId = '';
+      var currentEvent = 'message';
+      final dataLines = <String>[];
 
-    await for (final line in streamed.stream.transform(utf8.decoder).transform(const LineSplitter())) {
-      if (line.isEmpty) {
-        if (dataLines.isNotEmpty) {
-          final rawData = dataLines.join('\n');
-          Map<String, dynamic> parsed = const {};
-          try {
-            final decoded = jsonDecode(rawData);
-            if (decoded is Map) parsed = Map<String, dynamic>.from(decoded);
-          } catch (_) {}
-          yield CloudSseEvent(id: currentId, type: currentEvent, data: parsed);
+      await for (final line in streamed.stream.transform(utf8.decoder).transform(const LineSplitter())) {
+        if (line.isEmpty) {
+          if (dataLines.isNotEmpty) {
+            final rawData = dataLines.join('\n');
+            Map<String, dynamic> parsed = const {};
+            try {
+              final decoded = jsonDecode(rawData);
+              if (decoded is Map) parsed = Map<String, dynamic>.from(decoded);
+            } catch (_) {}
+            yield CloudSseEvent(id: currentId, type: currentEvent, data: parsed);
+          }
+          currentId = '';
+          currentEvent = 'message';
+          dataLines.clear();
+          continue;
         }
-        currentId = '';
-        currentEvent = 'message';
-        dataLines.clear();
-        continue;
+        if (line.startsWith(':')) continue;
+        if (line.startsWith('id:')) {
+          currentId = line.substring(3).trim();
+        } else if (line.startsWith('event:')) {
+          currentEvent = line.substring(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.add(line.substring(5).trim());
+        }
       }
-      if (line.startsWith(':')) continue;
-      if (line.startsWith('id:')) {
-        currentId = line.substring(3).trim();
-      } else if (line.startsWith('event:')) {
-        currentEvent = line.substring(6).trim();
-      } else if (line.startsWith('data:')) {
-        dataLines.add(line.substring(5).trim());
-      }
+    } catch (_) {
+      if (api.isClosed) return;
+      rethrow;
     }
   }
 

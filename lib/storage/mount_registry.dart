@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../database/app_database.dart';
 import '../library/deterministic_keys.dart';
+import '../library/member_scan_state_store.dart';
 import '../services/credential_vault.dart';
 import '../utils/app_logger.dart';
 import 'drivers/quark_storage_driver.dart';
@@ -221,13 +222,27 @@ class MountRegistry {
     );
   });
 
-  Future<bool> updateQuarkOptions(String id, {required bool autoIncrementalScan}) => _db.transaction(() async {
-    final mount = await get(id);
-    if (mount == null || mount.kind != StorageKind.quark) return false;
-    final config = jsonEncode({...mount.config, MountKeys.autoIncrementalScan: autoIncrementalScan});
-    await (_db.update(_db.mounts)..where((t) => t.id.equals(id))).write(MountsCompanion(configJson: Value(config)));
-    return true;
-  });
+  Future<bool> updateQuarkOptions(String id, {required bool autoIncrementalScan, bool recordSync = true}) =>
+      _db.transaction(() async {
+        final mount = await get(id);
+        if (mount == null || mount.kind != StorageKind.quark) return false;
+        final config = jsonEncode({...mount.config, MountKeys.autoIncrementalScan: autoIncrementalScan});
+        await (_db.update(_db.mounts)..where((t) => t.id.equals(id))).write(MountsCompanion(configJson: Value(config)));
+        await _db.customStatement(
+          'UPDATE member_mount_owners SET synced_config_rev = config_rev '
+          'WHERE local_id = ? AND synced_config_rev = config_rev - 1',
+          [id],
+        );
+        if (recordSync) {
+          await MemberScanStateStore(_db).recordAutoIncrementalToggle(
+            mountId: id,
+            rootFolderId: mount.configString(MountKeys.rootFolderId) ?? QuarkStorageDriver.defaultRootFolderId,
+            enabled: autoIncrementalScan,
+            updatedAtMs: clock.now().millisecondsSinceEpoch,
+          );
+        }
+        return true;
+      });
 
   Future<void> remove(String id) async {
     await (_db.delete(_db.mounts)..where((t) => t.id.equals(id))).go();

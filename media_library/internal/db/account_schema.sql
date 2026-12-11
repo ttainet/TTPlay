@@ -305,7 +305,7 @@ CREATE TABLE client_logs (
 CREATE TABLE account_library_records (
     revision INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    kind TEXT NOT NULL CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection')), entity_key TEXT NOT NULL, digest TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection','scan_state')), entity_key TEXT NOT NULL, digest TEXT NOT NULL,
     source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count>=0),
     ciphertext TEXT NOT NULL, deleted INTEGER NOT NULL CHECK(kind <> 'media' OR deleted=0),
     updated_at INTEGER NOT NULL DEFAULT 0,

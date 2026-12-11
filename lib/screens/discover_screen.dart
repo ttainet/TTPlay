@@ -678,7 +678,6 @@ class _DiscoverScreenState extends State<DiscoverScreen>
   @override
   void manualRefresh() {
     unawaited(_refreshFromToolbar());
-    unawaited(triggerLocalToolbarIncrementalRefresh(context, source: '首页'));
   }
 
   Future<void> _refreshFromToolbar() async {
@@ -723,6 +722,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
         }
         if (!mounted) return;
       }
+      unawaited(triggerLocalToolbarIncrementalRefresh(context, source: '首页'));
       final discoverSw = Stopwatch()..start();
       try {
         outcome = await _discover.refreshNow();
@@ -1622,11 +1622,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                   left: -26,
                   right: 0,
                   // Centered on the same safe width as the hero item above it.
-                  child: SafeArea(
-                    top: false,
-                    bottom: false,
-                    child: _buildHeroIndicatorBar(context),
-                  ),
+                  child: SafeArea(top: false, bottom: false, child: _buildHeroIndicatorBar(context)),
                 ),
             ],
           ),
@@ -1814,10 +1810,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                   logoPath: heroItem.clearLogoPath,
                   width: math.min(340.0, constraints.maxWidth),
                   height: 70,
-                  fallbackWidth: ClearLogoImage.fallbackWidthFor(
-                    logoWidth: 340.0,
-                    available: constraints.maxWidth,
-                  ),
+                  fallbackWidth: ClearLogoImage.fallbackWidthFor(logoWidth: 340.0, available: constraints.maxWidth),
                   alignment: Alignment.bottomLeft,
                   logoToneTarget: logoToneTargetFor(
                     surface: theme.scaffoldBackgroundColor,
@@ -1842,11 +1835,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                 spacing: 8,
                 runSpacing: 6,
                 children: [
-                  V3StatusPill(
-                    label: contentTypeLabel,
-                    color: tTokens?.accent ?? colorScheme.primary,
-                    showDot: false,
-                  ),
+                  V3StatusPill(label: contentTypeLabel, color: tTokens?.accent ?? colorScheme.primary, showDot: false),
                   if (heroItem.rating != null)
                     V3StatusPill(
                       label: '★ ${formatRating(heroItem.rating!)}',
@@ -1983,10 +1972,9 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                             children: [
                               Text(
                                 '有 $unmatched 个视频文件未自动刮削匹配',
-                                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                                  fontWeight: FontWeight.w700,
-                                  color: scheme.onSurface,
-                                ),
+                                style: Theme.of(
+                                  context,
+                                ).textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
                               ),
                               const SizedBox(height: 1),
                               Text(
@@ -2002,10 +1990,7 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                         const SizedBox(width: 12),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: warnColor,
-                            borderRadius: BorderRadius.circular(999),
-                          ),
+                          decoration: BoxDecoration(color: warnColor, borderRadius: BorderRadius.circular(999)),
                           child: const Text(
                             '立即人工纠偏',
                             style: TextStyle(color: Color(0xFF140C09), fontSize: 11.5, fontWeight: FontWeight.w700),
@@ -2017,7 +2002,11 @@ class _DiscoverScreenState extends State<DiscoverScreen>
                           child: IconButton(
                             padding: EdgeInsets.zero,
                             constraints: const BoxConstraints.tightFor(width: 26, height: 26),
-                            icon: AppIcon(Symbols.close_rounded, size: 15, color: th?.textMuted ?? scheme.onSurfaceVariant),
+                            icon: AppIcon(
+                              Symbols.close_rounded,
+                              size: 15,
+                              color: th?.textMuted ?? scheme.onSurfaceVariant,
+                            ),
                             onPressed: () => setState(() => _unmatchedBannerDismissed = true),
                           ),
                         ),
@@ -2578,7 +2567,9 @@ class _DesktopContinueWatchingCardState extends State<_DesktopContinueWatchingCa
     final epTitle = item.title;
     final subLabel = hasProgress
         ? t.discover.minutesLeft(minutes: minutesLeft)
-        : (item.isEpisode && epTitle != null && epTitle.isNotEmpty ? epTitle : (item.year?.toString() ?? t.common.play));
+        : (item.isEpisode && epTitle != null && epTitle.isNotEmpty
+              ? epTitle
+              : (item.year?.toString() ?? t.common.play));
     final highlighted = _hovered || _focused;
 
     return Focus(

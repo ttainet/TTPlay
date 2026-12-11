@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"ttplay/media_library/internal/vault"
@@ -38,9 +39,9 @@ func TestMigrationsIdempotencyAndAllTables(t *testing.T) {
 		t.Fatalf("expected library.db file: %v", err)
 	}
 	ver, err := s1.SchemaVersion()
-	if err != nil || ver != 15 {
+	if err != nil || ver != 16 {
 		_ = s1.Close()
-		t.Fatalf("schema version = %d, err = %v, want 15", ver, err)
+		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
 	}
 	_ = s1.Close()
 
@@ -51,8 +52,8 @@ func TestMigrationsIdempotencyAndAllTables(t *testing.T) {
 	}
 	defer s2.Close()
 	ver2, err := s2.SchemaVersion()
-	if err != nil || ver2 != 15 {
-		t.Fatalf("schema version on reopen = %d, err = %v, want 15", ver2, err)
+	if err != nil || ver2 != 16 {
+		t.Fatalf("schema version on reopen = %d, err = %v, want 16", ver2, err)
 	}
 
 	expectedTables := []string{
@@ -179,8 +180,8 @@ func TestMigrationV11ToV12(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 15 {
-		t.Fatalf("schema version = %d, err = %v, want 15", ver, err)
+	if err != nil || ver != 16 {
+		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
 	}
 
 	var lastSync sql.NullInt64
@@ -308,8 +309,8 @@ func TestMigrationV13ToV14(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 15 {
-		t.Fatalf("schema version = %d, err = %v, want 15", ver, err)
+	if err != nil || ver != 16 {
+		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
 	}
 	var count int
 	if err := store.ReadDB().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='drive_accounts'").Scan(&count); err != nil || count != 0 {
@@ -357,8 +358,8 @@ func TestMigrationV14ToV15(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 15 {
-		t.Fatalf("schema version = %d, err = %v, want 15", ver, err)
+	if err != nil || ver != 16 {
+		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
 	}
 	for _, tbl := range []string{"drive_apps", "drive_logins", "crash_events", "crash_symbols"} {
 		var count int
@@ -369,5 +370,63 @@ func TestMigrationV14ToV15(t *testing.T) {
 	var val string
 	if err := store.ReadDB().QueryRow(`SELECT settings FROM drive_apps WHERE provider='quark-fn'`).Scan(&val); err != nil || val != "sealed" {
 		t.Fatalf("existing drive_apps row modified or lost: val=%q err=%v", val, err)
+	}
+}
+
+func TestMigrationV15ToV16(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "library.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	// Seed a v15 schema with the legacy 7-kind CHECK constraint.
+	legacySchema := strings.Replace(
+		accountSchema,
+		"CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection','scan_state'))",
+		"CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection'))",
+		1,
+	)
+	for _, stmt := range []string{
+		legacySchema,
+		driveSchema,
+		crashSchema,
+		`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at INTEGER NOT NULL)`,
+		`INSERT INTO schema_migrations VALUES (15,'crash_reports_and_symbols',1000)`,
+		`INSERT INTO accounts(id,username,password_salt,password_hash,created_at,updated_at) VALUES ('acc-1','alice','s','h',1000,1000)`,
+		`INSERT INTO account_library_records(revision,account_id,kind,entity_key,digest,source_count,ciphertext,deleted,updated_at,updated_by_device_id) VALUES (5,'acc-1','media','k1','d1',2,'cipher',0,1500,'dev-1')`,
+	} {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			t.Fatalf("seed v15 stmt: %v", err)
+		}
+	}
+	_ = rawDB.Close()
+
+	v, err := vault.Open(dir, "")
+	if err != nil {
+		t.Fatalf("open vault: %v", err)
+	}
+	store, err := Open(dir, v)
+	if err != nil {
+		t.Fatalf("migrate v15 -> v16: %v", err)
+	}
+	defer store.Close()
+
+	ver, err := store.SchemaVersion()
+	if err != nil || ver != 16 {
+		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+	}
+	var keptRev int64
+	var keptKey string
+	if err := store.ReadDB().QueryRow(`SELECT revision, entity_key FROM account_library_records WHERE account_id='acc-1' AND kind='media'`).Scan(&keptRev, &keptKey); err != nil || keptRev != 5 || keptKey != "k1" {
+		t.Fatalf("existing media record lost or altered: rev=%d key=%q err=%v", keptRev, keptKey, err)
+	}
+	res, err := store.DB().Exec(`INSERT INTO account_library_records(account_id,kind,entity_key,digest,source_count,ciphertext,deleted) VALUES ('acc-1','scan_state','r1','d2',0,'cipher2',0)`)
+	if err != nil {
+		t.Fatalf("insert scan_state after migration failed: %v", err)
+	}
+	newRev, err := res.LastInsertId()
+	if err != nil || newRev <= 5 {
+		t.Fatalf("expected new revision > 5, got %d err=%v", newRev, err)
 	}
 }
