@@ -3488,6 +3488,162 @@ void main() {
       expect(desktopEpisodeNumberGridColumns(320), 3);
     });
   });
+
+  group('desktop landscape layout', () {
+    testWidgets('aligns hero poster, full-width overview, episodes toolbar, and number-grid duration', (tester) async {
+      TvDetectionService.debugSetAppleTVOverride(false);
+      await SettingsService.getInstance();
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      const summary =
+          'A long desktop overview passage designed to verify that the text spans the full available '
+          'content width rather than stopping at 740 pixels, leaving awkward empty space on the right '
+          'side of a widescreen desktop window above the full-width episode grid.';
+      final show = testMediaItem(
+        id: 'desktop_show',
+        backend: MediaBackend.jellyfin,
+        kind: MediaKind.show,
+        title: 'Desktop Show',
+        summary: summary,
+        leafCount: 2,
+        viewedLeafCount: 0,
+        serverId: 'server_1',
+        serverName: 'Server',
+      );
+      final season = testMediaItem(
+        id: 'desktop_season_1',
+        backend: MediaBackend.jellyfin,
+        kind: MediaKind.season,
+        title: 'Season 1',
+        index: 1,
+        leafCount: 2,
+        viewedLeafCount: 0,
+        parentId: show.id,
+        serverId: show.serverId,
+        serverName: show.serverName,
+      );
+      final episodes = [
+        testMediaItem(
+          id: 'desktop_ep_1',
+          backend: MediaBackend.jellyfin,
+          kind: MediaKind.episode,
+          title: 'Episode 1',
+          summary: 'First episode summary.',
+          index: 1,
+          durationMs: 26 * 60 * 1000,
+          parentId: season.id,
+          parentIndex: 1,
+          grandparentId: show.id,
+          serverId: show.serverId,
+          serverName: show.serverName,
+        ),
+        testMediaItem(
+          id: 'desktop_ep_2',
+          backend: MediaBackend.jellyfin,
+          kind: MediaKind.episode,
+          title: 'Episode 2',
+          summary: 'Second episode summary.',
+          index: 2,
+          durationMs: 23 * 60 * 1000,
+          parentId: season.id,
+          parentIndex: 1,
+          grandparentId: show.id,
+          serverId: show.serverId,
+          serverName: show.serverName,
+        ),
+      ];
+      final client = _FakeMediaServerClient(
+        show: show,
+        childrenByParent: {
+          show.id: [season],
+          season.id: episodes,
+        },
+      );
+
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      PlexApiCache.initialize(db);
+      JellyfinApiCache.initialize(db);
+      final downloadManager = DownloadManagerService(
+        database: db,
+        storageService: DownloadStorageService.instance,
+        clientResolver: (serverId, {clientScopeId}) => null,
+      );
+      downloadManager.recoveryFuture = Future<void>.value();
+      final downloadProvider = DownloadProvider.forTesting(downloadManager: downloadManager, database: db);
+      await downloadProvider.ensureInitialized();
+
+      final multi = testMultiServer(clients: [client]);
+      final watchStateOverlay = WatchStateStore();
+      final offlineWatch = OfflineWatchSyncService(database: db, serverManager: multi.manager);
+
+      addTearDown(() async {
+        watchStateOverlay.dispose();
+        offlineWatch.dispose();
+        downloadProvider.dispose();
+        downloadManager.dispose();
+        await db.close();
+      });
+
+      await tester.pumpWidget(
+        TranslationProvider(
+          child: MultiProvider(
+            providers: [
+              ChangeNotifierProvider<MultiServerProvider>.value(value: multi.provider),
+              ChangeNotifierProvider<DownloadProvider>.value(value: downloadProvider),
+              ChangeNotifierProvider<WatchStateStore>.value(value: watchStateOverlay),
+              ChangeNotifierProvider<OfflineWatchSyncService>.value(value: offlineWatch),
+            ],
+            child: MaterialApp(
+              theme: monoTheme(MonoPalette.dark).copyWith(platform: TargetPlatform.windows),
+              home: withProfileNavigationScope(child: MediaDetailScreen(metadata: show)),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      // Desktop content horizontal padding is 24px on both sides (1280 -> 24..1256).
+      final overviewTitleFinder = find.text(t.discover.overview);
+      expect(tester.getTopLeft(overviewTitleFinder).dx, moreOrLessEquals(24, epsilon: 1));
+
+      final overviewRect = tester.getRect(find.byType(CollapsibleText));
+      expect(overviewRect.left, moreOrLessEquals(24, epsilon: 1));
+      expect(overviewRect.right, moreOrLessEquals(1256, epsilon: 1));
+      expect(overviewRect.width, greaterThan(1000));
+
+      // Side-by-side desktop hero poster aligns with the 24px content left edge.
+      final heroHeader = find.byType(SliverToBoxAdapter).first;
+      final heroPoster = find.descendant(of: heroHeader, matching: find.byType(ClipRRect)).first;
+      expect(tester.getTopLeft(heroPoster).dx, moreOrLessEquals(24, epsilon: 1));
+
+      // Episodes header toggle group aligns flush with the right edge of the episode grid.
+      final gridRect = tester.getRect(find.byType(GridView));
+      expect(gridRect.left, moreOrLessEquals(24, epsilon: 1));
+      expect(gridRect.right, moreOrLessEquals(1256, epsilon: 1));
+
+      final segmentedContainer = find.ancestor(of: find.text('集号方格'), matching: find.byType(Container)).at(1);
+      expect(tester.getTopRight(segmentedContainer).dx, moreOrLessEquals(gridRect.right, epsilon: 1));
+
+      // Switching to number grid keeps episode duration flush with the tile's right padding.
+      await tester.ensureVisible(find.text('集号方格'));
+      await tester.tap(find.text('集号方格'));
+      await tester.pumpAndSettle();
+
+      final ep1Duration = find.text('26:00');
+      expect(ep1Duration, findsOneWidget);
+      final ep1Tile = find.ancestor(of: ep1Duration, matching: find.byType(AnimatedContainer)).first;
+      final ep1TileRect = tester.getRect(ep1Tile);
+      final ep1DurationRect = tester.getRect(ep1Duration);
+      expect(ep1TileRect.right - ep1DurationRect.right, moreOrLessEquals(11, epsilon: 2));
+    });
+  });
 }
 
 Map<String, dynamic> _previewItem(

@@ -1,7 +1,7 @@
 name: ttplay
 description: "TTPlay - Cross-platform smart media library and universal player (based on Plezy)"
 publish_to: "none"
-version: 2.26.50+210
+version: 2.26.51+211
 
 environment:
   # Dart floor stays 3.12: freezed 3.x emits `final` constructor parameters,

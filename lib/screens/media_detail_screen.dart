@@ -3492,6 +3492,11 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
     }
   }
 
+  bool _isDesktopLandscape(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return PlatformDetector.isDesktopNonTv(context) && size.width > size.height && size.width >= 900;
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isDeleted) {
@@ -3574,8 +3579,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
               _HeroChips.actionGap +
               _heroActionHeight +
               _heroBottomInset;
-    final isDesktopLandscape =
-        PlatformDetector.isDesktopNonTv(context) && size.width > size.height && size.width >= 900;
+    final isDesktopLandscape = _isDesktopLandscape(context);
     final headerHeight = isTv
         ? size.height
         : isDesktopLandscape
@@ -3647,30 +3651,25 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
                               if (!isTv && metadata.summary != null && metadata.summary!.isNotEmpty) ...[
                                 Text(key: _overviewSectionKey, t.discover.overview, style: sectionTitleStyle),
                                 const SizedBox(height: 12),
-                                ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth: PlatformDetector.isDesktopNonTv(context) ? 740 : double.infinity,
+                                CollapsibleText(
+                                  text: metadata.summary!,
+                                  maxLines: isMobile ? 6 : 4,
+                                  style: theme.textTheme.bodyLarge?.copyWith(
+                                    height: PlatformDetector.isDesktopNonTv(context) ? 1.65 : 1.6,
                                   ),
-                                  child: CollapsibleText(
-                                    text: metadata.summary!,
-                                    maxLines: isMobile ? 6 : 4,
-                                    style: theme.textTheme.bodyLarge?.copyWith(
-                                      height: PlatformDetector.isDesktopNonTv(context) ? 1.65 : 1.6,
-                                    ),
-                                    focusNode: _overviewFocusNode,
-                                    skipTraversal: false,
-                                    onNavigateUp: () {
-                                      _scrollController.animateTo(
-                                        0,
-                                        duration: const Duration(milliseconds: 200),
-                                        curve: Curves.easeOut,
-                                      );
-                                      _playButtonFocusNode.requestFocus();
-                                    },
-                                    onNavigateDown: _focusBelowOverview,
-                                    onNavigateLeft: () {},
-                                    onNavigateRight: () {},
-                                  ),
+                                  focusNode: _overviewFocusNode,
+                                  skipTraversal: false,
+                                  onNavigateUp: () {
+                                    _scrollController.animateTo(
+                                      0,
+                                      duration: const Duration(milliseconds: 200),
+                                      curve: Curves.easeOut,
+                                    );
+                                    _playButtonFocusNode.requestFocus();
+                                  },
+                                  onNavigateDown: _focusBelowOverview,
+                                  onNavigateLeft: () {},
+                                  onNavigateRight: () {},
                                 ),
                                 const SizedBox(height: 12),
                               ],
@@ -4915,14 +4914,15 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
     // the status bar plus the back-button strip so the logo can never grow
     // up underneath the button on a short hero.
     final inDesktopShell = PlatformDetector.isDesktopNonTv(context) && DesktopTopBarScope.of(context);
+    final sideInset = _isDesktopLandscape(context) ? 24.0 : _heroSideInset;
     return SafeArea(
       top: false,
       bottom: false,
       child: Padding(
         padding: EdgeInsets.fromLTRB(
-          _heroSideInset,
+          sideInset,
           MediaQuery.paddingOf(context).top + (inDesktopShell ? 14 : _heroChromeHeight),
-          _heroSideInset,
+          sideInset,
           _heroBottomInset,
         ),
         child: _buildHeroHeaderContent(context, metadata),
@@ -4931,9 +4931,7 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
   }
 
   Widget _buildHeroHeaderContent(BuildContext context, MediaItem metadata) {
-    final size = MediaQuery.sizeOf(context);
-    final isDesktopLandscape =
-        PlatformDetector.isDesktopNonTv(context) && size.width > size.height && size.width >= 900;
+    final isDesktopLandscape = _isDesktopLandscape(context);
     return LayoutBuilder(
       builder: (context, constraints) {
         if (constraints.maxHeight <= 0 || constraints.maxWidth <= 0) return const SizedBox.shrink();
@@ -5404,26 +5402,32 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
 
     return Row(
       children: [
-        Flexible(
-          child: Text(
-            key: _seasonsSectionKey,
-            t.libraries.groupings.episodes,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: sectionTitleStyle,
+        Expanded(
+          child: Row(
+            children: [
+              Flexible(
+                child: Text(
+                  key: _seasonsSectionKey,
+                  t.libraries.groupings.episodes,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: sectionTitleStyle,
+                ),
+              ),
+              if (_episodes.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                V3StatusPill(
+                  label: '${_episodes.length} 集',
+                  color: th?.textMuted ?? scheme.onSurfaceVariant,
+                  backgroundColor: th?.surfaceElevated ?? scheme.surfaceContainerHigh,
+                  borderColor: th?.outline ?? scheme.outlineVariant,
+                  showDot: false,
+                ),
+              ],
+            ],
           ),
         ),
-        if (_episodes.isNotEmpty) ...[
-          const SizedBox(width: 8),
-          V3StatusPill(
-            label: '${_episodes.length} 集',
-            color: th?.textMuted ?? scheme.onSurfaceVariant,
-            backgroundColor: th?.surfaceElevated ?? scheme.surfaceContainerHigh,
-            borderColor: th?.outline ?? scheme.outlineVariant,
-            showDot: false,
-          ),
-        ],
-        const Spacer(),
+        SizedBox(width: isDesktop ? 12 : 8),
         SettingValueBuilder<bool>(
           pref: SettingsService.hideSpoilers,
           builder: (context, hideSpoilers, _) => Tooltip(
@@ -5893,60 +5897,65 @@ class _MediaDetailScreenState extends State<MediaDetailScreen>
                               children: [
                                 Row(
                                   children: [
-                                    Flexible(
-                                      child: Text(
-                                        '第 $epNum 集',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.w800,
-                                          fontSize: showDuration ? 13 : 12,
-                                          color: hasProgress ? accent : scheme.onSurface,
-                                        ),
+                                    Expanded(
+                                      child: Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              '第 $epNum 集',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontWeight: FontWeight.w800,
+                                                fontSize: showDuration ? 13 : 12,
+                                                color: hasProgress ? accent : scheme.onSurface,
+                                              ),
+                                            ),
+                                          ),
+                                          if (hasProgress || isWatched || isLatest) const SizedBox(width: 4),
+                                          if (hasProgress)
+                                            V3StatusPill(
+                                              label: '在看',
+                                              color: accent,
+                                              showDot: false,
+                                              fontSize: showDuration ? 10 : 9,
+                                              padding: showDuration
+                                                  ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
+                                                  : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                            )
+                                          else if (isWatched)
+                                            V3StatusPill(
+                                              label: '已看',
+                                              color: th?.good ?? Colors.green,
+                                              showDot: false,
+                                              fontSize: showDuration ? 10 : 9,
+                                              padding: showDuration
+                                                  ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
+                                                  : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                            )
+                                          else if (isLatest)
+                                            V3StatusPill(
+                                              label: '最新',
+                                              color: th?.good ?? Colors.green,
+                                              showDot: false,
+                                              fontSize: showDuration ? 10 : 9,
+                                              padding: showDuration
+                                                  ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
+                                                  : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                                            ),
+                                        ],
                                       ),
                                     ),
-                                    const SizedBox(width: 4),
-                                    if (hasProgress)
-                                      V3StatusPill(
-                                        label: '在看',
-                                        color: accent,
-                                        showDot: false,
-                                        fontSize: showDuration ? 10 : 9,
-                                        padding: showDuration
-                                            ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
-                                            : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                      )
-                                    else if (isWatched)
-                                      V3StatusPill(
-                                        label: '已看',
-                                        color: th?.good ?? Colors.green,
-                                        showDot: false,
-                                        fontSize: showDuration ? 10 : 9,
-                                        padding: showDuration
-                                            ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
-                                            : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                      )
-                                    else if (isLatest)
-                                      V3StatusPill(
-                                        label: '最新',
-                                        color: th?.good ?? Colors.green,
-                                        showDot: false,
-                                        fontSize: showDuration ? 10 : 9,
-                                        padding: showDuration
-                                            ? const EdgeInsets.symmetric(horizontal: 7, vertical: 3)
-                                            : const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
-                                      ),
-                                    if (showDuration) ...[
-                                      const Spacer(),
-                                      if (durationLabel != null)
-                                        Text(
-                                          durationLabel,
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            fontFamily: 'Consolas',
-                                            color: th?.textMuted ?? scheme.onSurfaceVariant,
-                                          ),
+                                    if (showDuration && durationLabel != null) ...[
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        durationLabel,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontFamily: 'Consolas',
+                                          color: th?.textMuted ?? scheme.onSurfaceVariant,
                                         ),
+                                      ),
                                     ],
                                   ],
                                 ),
