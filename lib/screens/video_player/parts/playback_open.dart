@@ -77,6 +77,29 @@ class _MediaOpenResult {
   final bool sidecarFallbackUsed;
 }
 
+/// Maximum window from the end of an item within which an automatic resume
+/// restarts from 0:00 instead of seeking into/past EOF.
+const int nearEndResumeMaxTailMs = 15000;
+
+/// Proportional tail window for shorter clips (5%, with a 1 s floor).
+const double nearEndResumeShortClipRatio = 0.05;
+const int nearEndResumeMinTailMs = 1000;
+
+/// Margin kept behind [durationMs] when clamping an explicit `requested`
+/// resume position so a version switch or stream recovery never seeks past EOF.
+const int explicitResumeEndGuardMs = 2000;
+
+int nearEndResumeTailMs(int durationMs) {
+  if (durationMs <= 0) return 0;
+  final proportional = (durationMs * nearEndResumeShortClipRatio).round();
+  return math.min(nearEndResumeMaxTailMs, math.max(nearEndResumeMinTailMs, proportional));
+}
+
+bool isNearEndResumeOffset({required int offsetMs, required int? durationMs}) {
+  if (durationMs == null || durationMs <= 0 || offsetMs <= 0) return false;
+  return offsetMs >= durationMs - nearEndResumeTailMs(durationMs);
+}
+
 /// Start position for a fresh open, in precedence order: an explicit
 /// caller request (version switch, stream recovery, Watch Together), the
 /// shuffle-starts-from-beginning override (#2303), locally tracked offline
@@ -86,13 +109,25 @@ Duration? resolveOpenResumePosition({
   bool shuffleFromBeginning = false,
   int? offlineOffsetMs,
   int? viewOffsetMs,
+  int? durationMs,
 }) {
-  if (requested != null) return requested;
-  if (shuffleFromBeginning) return Duration.zero;
-  if (offlineOffsetMs != null && offlineOffsetMs > 0) {
-    return Duration(milliseconds: offlineOffsetMs);
+  if (requested != null) {
+    if (durationMs != null && durationMs > 0 && requested.inMilliseconds > 0) {
+      final maxExplicitMs = math.max(0, durationMs - explicitResumeEndGuardMs);
+      if (requested.inMilliseconds > maxExplicitMs) {
+        return Duration(milliseconds: maxExplicitMs);
+      }
+    }
+    return requested;
   }
-  return viewOffsetMs != null ? Duration(milliseconds: viewOffsetMs) : null;
+  if (shuffleFromBeginning) return Duration.zero;
+  final storedOffsetMs = (offlineOffsetMs != null && offlineOffsetMs > 0) ? offlineOffsetMs : viewOffsetMs;
+  if (storedOffsetMs == null) return null;
+  if (storedOffsetMs <= 0) return Duration(milliseconds: storedOffsetMs);
+  if (isNearEndResumeOffset(offsetMs: storedOffsetMs, durationMs: durationMs)) {
+    return Duration.zero;
+  }
+  return Duration(milliseconds: storedOffsetMs);
 }
 
 /// Shared building blocks for opening media on the live player.
@@ -292,6 +327,7 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
     required bool isOffline,
     required OfflineWatchSyncService offlineWatchService,
     Duration? requested,
+    int? durationMs,
   }) async {
     final shuffleFromBeginning =
         requested == null && mounted && _opensShuffledFromBeginning(await SettingsService.getInstance());
@@ -309,6 +345,7 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
       shuffleFromBeginning: shuffleFromBeginning,
       offlineOffsetMs: offlineOffsetMs,
       viewOffsetMs: metadata.viewOffsetMs,
+      durationMs: durationMs ?? metadata.durationMs,
     );
   }
 
@@ -966,6 +1003,9 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
     );
     if (!shouldContinue()) return const _MediaOpenResult(didOpen: false);
 
+    final sourceStart = timing.mediaStart != null && timing.mediaStart! > timing.timelineOffset
+        ? timing.mediaStart! - timing.timelineOffset
+        : null;
     final media = Media(videoUrl, start: timing.mediaStart, headers: headers);
     final sidecarOpenGuard = MpvSidecarOpenGuard.armIfNeeded(outcome: outcome, subtitles: externalSubtitlesAtOpen);
     // Both call sites check [shouldContinue] on the statement before, with no
@@ -977,6 +1017,8 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
       _lastLogError = null;
       _mountGatewayTimedOut = false;
       _transportFaultSeen = false;
+      _openHttp416Seen = false;
+      _currentOpenStartPosition = sourceStart;
       onOpening?.call();
       return player.open(
         media,

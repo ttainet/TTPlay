@@ -744,6 +744,7 @@ extension _VideoPlayerReloadMethods on VideoPlayerScreenState {
             isOffline: true,
             offlineWatchService: offlineWatchService,
             requested: resumePosition,
+            durationMs: result.mediaInfo?.partTimeline?.duration.inMilliseconds ?? metadata.durationMs,
           );
           if (!isCurrentReload()) return MediaReloadOutcome.superseded;
         }
@@ -866,6 +867,7 @@ extension _VideoPlayerReloadMethods on VideoPlayerScreenState {
           },
           onOpening: () {
             _firstFrame.resetRenderedForAttempt();
+            if (isItemChange) _startEofRestartUsed = false;
             // 503s observed from here on belong to the replacement open.
             _http503Watchdog.disarm();
           },

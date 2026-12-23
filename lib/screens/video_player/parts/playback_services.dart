@@ -193,6 +193,13 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
           _onVideoCompleted(false);
           return;
         }
+        if (_tryRecoverPreFirstFrameStartFailure(
+          currentPlayer,
+          reason: 'pre-first-frame EOF at start offset',
+          requireLoadStarted: true,
+        )) {
+          return;
+        }
         unawaited(
           _eofRecovery
               .interceptEof(currentPlayer)

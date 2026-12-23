@@ -1,7 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 import '../services/playback_launch_observer.dart';
 import '../media/ids.dart';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -1858,6 +1859,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
               requested: widget.initialPosition,
               shuffleFromBeginning: widget.initialPosition == null && _opensShuffledFromBeginning(settingsService),
               viewOffsetMs: _currentMetadata.viewOffsetMs,
+              durationMs: _currentMetadata.durationMs,
             ),
           ),
           offlineLibraryMode: false,
@@ -2849,6 +2851,19 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
 
   /// The DV P5 unreshaped fallback was already chosen for the item on screen.
   bool _dvP5UnreshapedFallbackUsed = false;
+
+  /// Whether the current open saw HTTP 416 (Range Not Satisfiable), e.g. from
+  /// a start offset beyond the real file length.
+  bool _openHttp416Seen = false;
+
+  /// File-local positive start offset passed to the current `player.open`, or
+  /// null when opening at 0:00. Used to detect pre-first-frame EOF/416 caused
+  /// by an out-of-range start offset.
+  Duration? _currentOpenStartPosition;
+
+  /// The pre-first-frame start-offset restart (reopen from 0:00) was already
+  /// tried once for the item on screen.
+  bool _startEofRestartUsed = false;
 
   /// Bounds an open the server keeps answering with HTTP 503 — that loop
   /// otherwise never raises an error (#1830). Armed from [_onPlayerLog],

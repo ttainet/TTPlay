@@ -24,6 +24,13 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
     // failed HLS open into an ANR. A new open resets the latch.
     if (_hasFatalPlaybackError) return;
 
+    final activePlayer = player;
+    if (activePlayer != null &&
+        (_openHttp416Seen || PlayerError.httpStatusFromLog(err.message) == 416) &&
+        _tryRecoverPreFirstFrameStartFailure(activePlayer, reason: 'HTTP 416 at start offset')) {
+      return;
+    }
+
     // A sidecar subtitle fetch can also log a status, but it never raises the
     // end-file error this handler is wired to, so a latched status belongs to
     // the primary media open.
@@ -314,6 +321,7 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
   void _onPlayerLog(PlayerLog log) {
     final status = PlayerError.httpStatusFromLog(log.text);
     if (status == 504) _mountGatewayTimedOut = true;
+    if (status == 416) _openHttp416Seen = true;
     if (status != null && fatalPlaybackHttpStatuses.contains(status)) _fatalHttpStatuses.add(status);
     // An open the server answers with 503 never fails on its own: ffmpeg's
     // reconnect loop retries 503 forever and mpv just reports buffering
@@ -368,6 +376,75 @@ extension _VideoPlayerErrorMethods on VideoPlayerScreenState {
       'No load progress for ${VideoPlayerScreenState._openDeadline.inSeconds}s before the first frame — giving up on this open',
     );
     _onPlayerError(PlayerError(t.messages.playbackFailed, cause: PlayerError.openTimedOut));
+  }
+
+  /// When an open requested a positive start offset (e.g. stale resume beyond
+  /// actual file length) and the backend hits EOF or HTTP 416 before any frame
+  /// renders, reopen once from 0:00 instead of timing out, failing, or
+  /// immediately triggering end-of-episode completion.
+  bool _tryRecoverPreFirstFrameStartFailure(
+    Player sourcePlayer, {
+    required String reason,
+    bool requireLoadStarted = false,
+  }) {
+    if (!mounted || _shuttingDown || _isExiting.value || widget.isLive) return false;
+    if (_hasFatalPlaybackError || _firstFrame.rendered || _startEofRestartUsed) return false;
+    if (player != sourcePlayer) return false;
+    final attempt = _playbackAttempt;
+    if (attempt == null || !attempt.isCurrent) return false;
+    if (requireLoadStarted && !attempt.outcome.loadStarted) return false;
+    final startPos = _currentOpenStartPosition;
+    if (startPos == null || startPos <= Duration.zero) return false;
+
+    _startEofRestartUsed = true;
+    appLogger.w('Restarting playback from 0:00 after $reason (requested start=${startPos.inMilliseconds}ms)');
+    _abortCurrentOpen('restarting from 0:00 after $reason');
+    unawaited(_restartFromBeginningAfterStartFailure(sourcePlayer, attempt.generation, reason: reason));
+    return true;
+  }
+
+  Future<void> _restartFromBeginningAfterStartFailure(
+    Player currentPlayer,
+    int generation, {
+    required String reason,
+  }) async {
+    if (_transitionGate.transition != PlaybackTransition.idle) {
+      await _transitionGate.waitForIdle(
+        () => _isCurrentPlaybackGeneration(generation, currentPlayer) && !_firstFrame.rendered,
+      );
+    } else {
+      // Yield a microtask so an in-flight synchronous open() finishes unwinding
+      // before the replacement reload supersedes its generation.
+      await Future<void>.delayed(Duration.zero);
+    }
+    if (!_isCurrentPlaybackGeneration(generation, currentPlayer) || _firstFrame.rendered || _hasFatalPlaybackError) {
+      return;
+    }
+    final request = _currentOpenRequest;
+    if (request == null) return;
+    _fatalHttpStatuses.clear();
+    _openHttp416Seen = false;
+    final outcome = await _reloadMediaInPlace(
+      metadata: request.metadata,
+      selectedMediaIndex: request.mediaIndex,
+      selectedMediaSourceId: request.mediaSourceId,
+      qualityPreset: request.qualityPreset,
+      forceTranscode: request.forceTranscode,
+      selectedAudioStreamId: request.audioStreamId,
+      useCurrentAudioStreamSelection: false,
+      resumePosition: Duration.zero,
+      preserveCurrentTrackSelection: true,
+      preservedAudioTrack: _sessionAudioPreference ?? _preferredAudioTrack,
+      preservedSubtitleTrack: _sessionSubtitlePreference ?? _preferredSubtitleTrack,
+      preservedSecondarySubtitleTrack: _sessionSecondarySubtitlePreference ?? _preferredSecondarySubtitleTrack,
+      showErrorUi: false,
+      reason: 'restart from beginning ($reason)',
+    );
+    if (!mounted || _shuttingDown) return;
+    if (outcome == MediaReloadOutcome.failed && !_hasFatalPlaybackError) {
+      _latchFatalPlaybackError(PlaybackFailureAction.fatal);
+      _presentPlaybackFailure(t.messages.playbackFailed);
+    }
   }
 
   String _redactPlayerError(String message) => LogRedactionManager.redact(message);

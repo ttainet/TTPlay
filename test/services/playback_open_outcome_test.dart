@@ -13,13 +13,14 @@ class _StreamPlayer implements Player {
   final loaded = StreamController<void>.broadcast();
   final restarted = StreamController<void>.broadcast();
   final failed = StreamController<void>.broadcast();
+  final completed = StreamController<bool>.broadcast();
   final switched = StreamController<void>.broadcast();
   final progress = StreamController<void>.broadcast();
 
   @override
   late final PlayerStreams streams = PlayerStreams(
     playing: const Stream.empty(),
-    completed: const Stream.empty(),
+    completed: completed.stream,
     buffering: const Stream.empty(),
     position: const Stream.empty(),
     duration: const Stream.empty(),
@@ -49,6 +50,7 @@ class _StreamPlayer implements Player {
     loaded.close(),
     restarted.close(),
     failed.close(),
+    completed.close(),
     switched.close(),
     progress.close(),
   ]);
@@ -299,5 +301,74 @@ void main() {
       expect(outcome.isSettled, isTrue);
       expect(async.nonPeriodicTimerCount, 0);
     });
+  });
+
+  test('pre-first-frame EOF settles waiters false, flags endedBeforeFirstFrame, and cancels deadline', () {
+    fakeAsync((async) {
+      var deadlines = 0;
+      final outcome = PlaybackOpenOutcome.armForTesting(
+        player,
+        deadline: const Duration(seconds: 30),
+        onDeadline: () => deadlines++,
+      );
+      bool? firstFrame;
+      bool? fileLoaded;
+      unawaited(outcome.firstFrame.then((v) => firstFrame = v));
+      unawaited(outcome.fileLoaded.then((v) => fileLoaded = v));
+
+      player.started.add(null);
+      async.flushMicrotasks();
+      expect(outcome.loadStarted, isTrue);
+
+      player.completed.add(true);
+      async.elapse(const Duration(minutes: 1));
+
+      expect(firstFrame, isFalse);
+      expect(fileLoaded, isFalse);
+      expect(outcome.endedBeforeFirstFrame, isTrue);
+      expect(outcome.failed, isFalse);
+      expect(outcome.isAborted, isFalse);
+      expect(deadlines, 0);
+      expect(async.nonPeriodicTimerCount, 0);
+    });
+  });
+
+  test('completed(true) before start and completed(false) are ignored', () async {
+    final outcome = PlaybackOpenOutcome.armForTesting(player);
+
+    player.completed.add(true);
+    await _settle();
+    expect(outcome.isSettled, isFalse);
+    expect(outcome.endedBeforeFirstFrame, isFalse);
+
+    player.started.add(null);
+    player.completed.add(false);
+    await _settle();
+    expect(outcome.isSettled, isFalse);
+    expect(outcome.endedBeforeFirstFrame, isFalse);
+  });
+
+  test('completed(true) after first frame does not mark endedBeforeFirstFrame', () async {
+    final outcome = PlaybackOpenOutcome.armForTesting(player);
+
+    player.started.add(null);
+    player.restarted.add(null);
+    await _settle();
+    player.completed.add(true);
+    await _settle();
+
+    expect(await outcome.firstFrame, isTrue);
+    expect(outcome.endedBeforeFirstFrame, isFalse);
+  });
+
+  test('Android ExoPlayer: pre-first-frame EOF after loaded settles outcome', () async {
+    final outcome = PlaybackOpenOutcome.armForTesting(player, startsOnAndroidExoPlayer: true);
+
+    player.loaded.add(null);
+    player.completed.add(true);
+    await _settle();
+
+    expect(await outcome.firstFrame, isFalse);
+    expect(outcome.endedBeforeFirstFrame, isTrue);
   });
 }

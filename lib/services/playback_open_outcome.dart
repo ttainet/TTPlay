@@ -49,6 +49,9 @@ class PlaybackOpenOutcome {
     _subscriptions.add(streams.fileLoaded.listen((_) => _onFileLoaded(), onDone: _onStreamsClosed));
     _subscriptions.add(streams.playbackRestart.listen((_) => _onPlaybackRestart(), onDone: _onStreamsClosed));
     _subscriptions.add(streams.fileLoadFailed.listen((_) => _onFileLoadFailed(), onDone: _onStreamsClosed));
+    // No onDone: tests and stub players may wire an empty completed stream;
+    // real stream closure is already observed via the lifecycle streams above.
+    _subscriptions.add(streams.completed.listen(_onCompleted));
     // No onDone: a backend without demuxer progress publishes an empty
     // stream, which is the absence of a signal, not a closed player.
     _subscriptions.add(streams.demuxerProgress.listen((_) => _onDemuxerProgress()));
@@ -101,6 +104,7 @@ class PlaybackOpenOutcome {
   /// the player was doing previously.
   bool _loadStarted = false;
   bool _failed = false;
+  bool _endedBeforeFirstFrame = false;
   String? _abortReason;
 
   /// mpv discovered a non-external audio or video track for the file. Fires
@@ -122,6 +126,12 @@ class PlaybackOpenOutcome {
   /// Whether every future has resolved. A first frame settles all of them;
   /// failure, [abort], and a closed player settle whatever is still pending.
   bool get isSettled => _firstFrame.isCompleted;
+
+  /// Whether the backend in charge has started this attempt's file since arming.
+  bool get loadStarted => _loadStarted;
+
+  /// The load hit EOF (`completed == true`) before rendering its first frame.
+  bool get endedBeforeFirstFrame => _endedBeforeFirstFrame;
 
   /// The load itself failed (`end-file reason=error` for this attempt's file).
   bool get failed => _failed;
@@ -176,6 +186,13 @@ class PlaybackOpenOutcome {
     _complete(_primaryMediaReady, true);
     _complete(_fileLoaded, true);
     _complete(_firstFrame, true);
+    _release();
+  }
+
+  void _onCompleted(bool done) {
+    if (!done || !_loadStarted || isSettled) return;
+    _endedBeforeFirstFrame = true;
+    _settlePending(false);
     _release();
   }
 

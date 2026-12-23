@@ -8,6 +8,7 @@ extension _VideoPlayerPlaybackStartMethods on VideoPlayerScreenState {
     bool isCurrentStart() => attempt.isCurrent;
     _firstFrame.resetRenderedForAttempt();
     _hasFatalPlaybackError = false;
+    _startEofRestartUsed = false;
     _dismissPlaybackFailure();
     // 503s observed from here on belong to this attempt's open.
     _http503Watchdog.disarm();
@@ -302,6 +303,7 @@ extension _VideoPlayerPlaybackStartMethods on VideoPlayerScreenState {
             isOffline: _isOfflinePlayback,
             offlineWatchService: offlineWatchService,
             requested: widget.initialPosition,
+            durationMs: result.mediaInfo?.partTimeline?.duration.inMilliseconds ?? _currentMetadata.durationMs,
           );
           return mounted && player == currentPlayer;
         },
