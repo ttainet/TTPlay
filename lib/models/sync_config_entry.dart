@@ -20,6 +20,10 @@ abstract final class SyncConfigNamespaces {
   static const workSpeed = 'work.speed';
   static const workSubOffset = 'work.sub_offset';
   static const appPrefs = 'app.prefs';
+  static const aggregatorSources = 'aggregator.sources';
+  static const aggregatorPrefs = 'aggregator.prefs';
+  static const aggregatorFavorites = 'aggregator.favorites';
+  static const aggregatorHistory = 'aggregator.history';
 }
 
 /// Typed schema descriptor for a synchronized configuration namespace stored in

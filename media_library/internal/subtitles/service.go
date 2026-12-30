@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,9 +23,10 @@ import (
 )
 
 const (
-	searchCacheTTLMs int64 = 6 * 60 * 60 * 1000
-	fileCacheTTLMs   int64 = 30 * 24 * 60 * 60 * 1000
-	providerTimeout        = 10 * time.Second
+	searchCacheTTLMs       int64 = 6 * 60 * 60 * 1000
+	searchStaleRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
+	maxSubtitleFileBytes   int64 = 16 * 1024 * 1024
+	providerTimeout              = 10 * time.Second
 )
 
 type Service struct {
@@ -162,7 +164,8 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 	}
 
 	cacheKey := buildSearchCacheKey(req, targets)
-	if cached, ok := s.loadSearchCache(cacheKey); ok {
+	cached, fresh, hasStale := s.loadSearchCacheWithStale(cacheKey)
+	if !req.Refresh && fresh {
 		cached.EnabledProviders = enabled
 		cached.Cached = true
 		return cached, nil
@@ -225,6 +228,12 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 	}
 
 	if successCount == 0 && lastErr != nil {
+		if !req.Refresh && hasStale {
+			cached.EnabledProviders = enabled
+			cached.Cached = true
+			cached.Warnings = warnings
+			return cached, nil
+		}
 		return SearchResult{
 			Candidates:       []Candidate{},
 			EnabledProviders: enabled,
@@ -242,7 +251,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (SearchResult, 
 		EnabledProviders: enabled,
 		Warnings:         warnings,
 	}
-	s.saveSearchCache(cacheKey, out)
+	if len(all) > 0 && len(warnings) == 0 {
+		s.saveSearchCache(cacheKey, out)
+	}
 	return out, nil
 }
 
@@ -318,15 +329,19 @@ func (s *Service) Download(ctx context.Context, req DownloadRequest) (Downloaded
 
 	req.Language = NormalizeLanguageCode(req.Language)
 	cacheKey := buildFileCacheKey(provider, req.Token, req.Season, req.Episode, req.Language)
-	if cached, ok := s.loadFileCache(cacheKey); ok {
-		cached.Cached = true
-		return cached, nil
-	}
-
-	val, err := s.flight.Do(cacheKey, func() (any, error) {
+	if !req.Refresh {
 		if cached, ok := s.loadFileCache(cacheKey); ok {
 			cached.Cached = true
 			return cached, nil
+		}
+	}
+
+	val, err := s.flight.Do(cacheKey, func() (any, error) {
+		if !req.Refresh {
+			if cached, ok := s.loadFileCache(cacheKey); ok {
+				cached.Cached = true
+				return cached, nil
+			}
 		}
 		cfg := s.store.GetServerSettings()
 		var (
@@ -449,15 +464,62 @@ func (s *Service) TestProviderConnection(ctx context.Context, provider string, o
 	}
 }
 
+func (s *Service) CacheStats() CacheStats {
+	var st CacheStats
+	if s.store == nil {
+		return st
+	}
+	rdb := s.store.ReadDB()
+	_ = rdb.QueryRow(`SELECT COUNT(*) FROM subtitle_search_cache`).Scan(&st.Searches)
+	_ = rdb.QueryRow(`SELECT COUNT(*) FROM subtitle_file_cache`).Scan(&st.Files)
+	st.DiskBytes = db.DirCacheSummary(filepath.Join(s.store.DataDir(), db.SubtitleCacheDirName)).Bytes
+	return st
+}
+
+func (s *Service) ClearCache(scope string) (int64, CacheStats, error) {
+	if s.store == nil {
+		return 0, CacheStats{}, nil
+	}
+	norm := strings.ToLower(strings.TrimSpace(scope))
+	if norm == "" {
+		norm = "all"
+	}
+	var tables []string
+	clearFiles := false
+	switch norm {
+	case "all":
+		tables = []string{"subtitle_search_cache", "subtitle_file_cache"}
+		clearFiles = true
+	case "search":
+		tables = []string{"subtitle_search_cache"}
+	case "files", "file":
+		tables = []string{"subtitle_file_cache"}
+		clearFiles = true
+	default:
+		return 0, CacheStats{}, fmt.Errorf("%w: unknown subtitle cache scope %q", ErrInvalidInput, scope)
+	}
+	var deleted int64
+	for _, tbl := range tables {
+		res, err := s.store.DB().Exec(`DELETE FROM ` + tbl)
+		if err != nil {
+			return deleted, CacheStats{}, err
+		}
+		n, _ := res.RowsAffected()
+		deleted += n
+	}
+	if clearFiles {
+		_ = db.ClearCacheDir(s.store.DataDir(), db.SubtitleCacheDirName)
+	}
+	applog.Infof("subtitles", "已清理字幕缓存 scope=%s 删除=%d 条", norm, deleted)
+	return deleted, s.CacheStats(), nil
+}
+
 func (s *Service) CleanupExpiredCache() error {
 	if s.store == nil {
 		return nil
 	}
-	now := s.nowFn()
-	if _, err := s.store.DB().Exec(`DELETE FROM subtitle_search_cache WHERE expires_at <= ?`, now); err != nil {
-		return err
-	}
-	if _, err := s.store.DB().Exec(`DELETE FROM subtitle_file_cache WHERE expires_at <= ?`, now); err != nil {
+	cutoff := s.nowFn() - searchStaleRetentionMs
+	if _, err := s.store.DB().Exec(`DELETE FROM subtitle_search_cache WHERE expires_at > 0 AND expires_at <= ?`, cutoff); err != nil {
 		return err
 	}
 	return nil
@@ -489,9 +551,9 @@ func buildFileCacheKey(provider, token string, season, episode int, lang string)
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) loadSearchCache(key string) (SearchResult, bool) {
+func (s *Service) loadSearchCacheWithStale(key string) (SearchResult, bool, bool) {
 	if s.store == nil {
-		return SearchResult{}, false
+		return SearchResult{}, false, false
 	}
 	var payload string
 	var exp int64
@@ -499,14 +561,16 @@ func (s *Service) loadSearchCache(key string) (SearchResult, bool) {
 		`SELECT payload_json, expires_at FROM subtitle_search_cache WHERE cache_key = ?`,
 		key,
 	).Scan(&payload, &exp)
-	if err != nil || exp <= s.nowFn() {
-		return SearchResult{}, false
+	if err != nil || payload == "" {
+		return SearchResult{}, false, false
 	}
 	var out SearchResult
 	if err := json.Unmarshal([]byte(payload), &out); err != nil {
-		return SearchResult{}, false
+		return SearchResult{}, false, false
 	}
-	return out, true
+	fresh := exp == 0 || exp > s.nowFn()
+	hasStale := len(out.Candidates) > 0
+	return out, fresh, hasStale
 }
 
 func (s *Service) saveSearchCache(key string, res SearchResult) {
@@ -534,10 +598,25 @@ func (s *Service) loadFileCache(key string) (DownloadedSubtitle, bool) {
 		`SELECT provider, filename, format, language, sha256, content_utf8, expires_at FROM subtitle_file_cache WHERE cache_key = ?`,
 		key,
 	).Scan(&out.Provider, &out.Filename, &out.Format, &out.Language, &out.SHA256, &out.Content, &exp)
-	if errors.Is(err, sql.ErrNoRows) || err != nil || exp <= s.nowFn() {
+	if errors.Is(err, sql.ErrNoRows) || err != nil {
 		return DownloadedSubtitle{}, false
 	}
-	return out, true
+	diskPath := db.SubtitleFilePath(s.store.DataDir(), key)
+	if raw, ok, rErr := db.ReadGzipCacheFile(diskPath, maxSubtitleFileBytes); rErr == nil && ok {
+		out.Content = string(raw)
+		return out, true
+	}
+	if out.Content != "" {
+		// Legacy SQLite row: migrate lazily to disk gzip and clear inline body.
+		if wErr := db.WriteGzipCacheFile(diskPath, []byte(out.Content)); wErr == nil {
+			_, _ = s.store.DB().Exec(
+				`UPDATE subtitle_file_cache SET content_utf8 = '', expires_at = 0 WHERE cache_key = ?`,
+				key,
+			)
+		}
+		return out, true
+	}
+	return DownloadedSubtitle{}, false
 }
 
 func (s *Service) saveFileCache(key string, sub DownloadedSubtitle) {
@@ -545,10 +624,16 @@ func (s *Service) saveFileCache(key string, sub DownloadedSubtitle) {
 		return
 	}
 	now := s.nowFn()
+	inlineContent := ""
+	diskPath := db.SubtitleFilePath(s.store.DataDir(), key)
+	if err := db.WriteGzipCacheFile(diskPath, []byte(sub.Content)); err != nil {
+		applog.Warnf("subtitles", "写入字幕磁盘缓存失败，回退 SQLite (%s): %v", key, err)
+		inlineContent = sub.Content
+	}
 	_, _ = s.store.DB().Exec(
 		`INSERT OR REPLACE INTO subtitle_file_cache(cache_key, provider, filename, format, language, sha256, content_utf8, fetched_at, expires_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		key, sub.Provider, sub.Filename, sub.Format, sub.Language, sub.SHA256, sub.Content, now, now+fileCacheTTLMs,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		key, sub.Provider, sub.Filename, sub.Format, sub.Language, sub.SHA256, inlineContent, now,
 	)
 }
 

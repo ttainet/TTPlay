@@ -19,6 +19,7 @@ import 'deterministic_keys.dart';
 
 part 'document_catalog.dart';
 part 'season_episode_details.dart';
+part 'music_library_repository.dart';
 
 /// String ids persisted in the library tables.
 abstract final class LibraryKinds {
@@ -26,6 +27,9 @@ abstract final class LibraryKinds {
   static const String show = 'show';
   static const String season = 'season';
   static const String episode = 'episode';
+  static const String artist = 'artist';
+  static const String album = 'album';
+  static const String track = 'track';
 }
 
 /// The shelves of the library, persisted as a title's `libraryType`.
@@ -39,6 +43,7 @@ abstract final class LibraryTypes {
   static const String anime = 'anime';
   static const String variety = 'variety';
   static const String documentary = 'documentary';
+  static const String music = 'music';
   static const String pending = 'pending';
 
   /// In the order the UI lists them.
@@ -50,6 +55,8 @@ abstract final class LibraryFileRoles {
   static const String subtitle = 'subtitle';
   static const String artwork = 'artwork';
   static const String nfo = 'nfo';
+  static const String audio = 'audio';
+  static const String lyric = 'lyric';
 }
 
 abstract final class LibraryMatchStates {
@@ -311,6 +318,9 @@ class LibraryRepository {
   Future<int> _refreshHierarchyWorkKeys(int itemId) async {
     final row = await (_db.select(_db.libraryItems)..where((t) => t.id.equals(itemId))).getSingleOrNull();
     if (row == null) return itemId;
+    if (row.kind == LibraryKinds.artist || row.kind == LibraryKinds.album || row.kind == LibraryKinds.track) {
+      return row.id;
+    }
 
     if (row.kind == LibraryKinds.season || row.kind == LibraryKinds.episode) {
       final parentShowId = row.showId ?? row.parentId;
@@ -510,6 +520,20 @@ class LibraryRepository {
           syncEpisodeNumber: Value(rootKey != null ? item.episodeNumber : null),
         ),
       );
+      return;
+    }
+    if (item.kind == LibraryKinds.track) {
+      final albumId = item.parentId;
+      final album = albumId == null
+          ? null
+          : await (_db.select(_db.libraryItems)..where((t) => t.id.equals(albumId))).getSingleOrNull();
+      await (_db.update(_db.libraryFiles)..where((t) => t.id.equals(fileId))).write(
+        LibraryFilesCompanion(
+          workKey: Value(album?.workKey ?? item.workKey),
+          syncSeasonNumber: const Value(null),
+          syncEpisodeNumber: const Value(null),
+        ),
+      );
     }
   }
 
@@ -658,6 +682,14 @@ class LibraryRepository {
         'library_scan_states',
       ]) {
         await _db.customStatement('DELETE FROM $table');
+      }
+      for (final table in const ['library_music_extras', 'music_scan_states']) {
+        final exists = await _db
+            .customSelect("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?", variables: [Variable(table)])
+            .getSingleOrNull();
+        if (exists != null) {
+          await _db.customStatement('DELETE FROM $table');
+        }
       }
     });
   }
@@ -813,12 +845,18 @@ class LibraryRepository {
       "OR EXISTS (SELECT 1 FROM downloaded_media d WHERE d.server_id = 'local-library' "
       'AND d.rating_key = CAST($alias.id AS TEXT) AND d.video_file_path IS NOT NULL))';
 
+  static String _leafAudioVisibleSql(String alias, String quotedHidden) =>
+      "(EXISTS (SELECT 1 FROM library_files f WHERE f.item_id = $alias.id AND f.role = 'audio' "
+      'AND f.mount_id NOT IN ($quotedHidden)))';
+
   Expression<bool> _visibilityFilter() {
     final hidden = hiddenMountIds();
     if (hidden.isEmpty) return const Constant(true);
     final quoted = hidden.map((id) => "'${id.replaceAll("'", "''")}'").join(', ');
     final selfLeaf = _leafVisibleSql('library_catalog_entries', quoted);
     final childLeaf = _leafVisibleSql('ep', quoted);
+    final selfAudioLeaf = _leafAudioVisibleSql('library_catalog_entries', quoted);
+    final childAudioLeaf = _leafAudioVisibleSql('tr', quoted);
     return CustomExpression<bool>(
       '(CASE '
       "WHEN library_catalog_entries.kind IN ('movie', 'episode') THEN $selfLeaf "
@@ -827,6 +865,13 @@ class LibraryRepository {
       ') '
       "WHEN library_catalog_entries.kind = 'season' THEN EXISTS ("
       "SELECT 1 FROM library_catalog_entries ep WHERE ep.kind = 'episode' AND ep.parent_id = library_catalog_entries.id AND $childLeaf"
+      ') '
+      "WHEN library_catalog_entries.kind = 'track' THEN $selfAudioLeaf "
+      "WHEN library_catalog_entries.kind = 'album' THEN EXISTS ("
+      "SELECT 1 FROM library_catalog_entries tr WHERE tr.kind = 'track' AND tr.parent_id = library_catalog_entries.id AND $childAudioLeaf"
+      ') '
+      "WHEN library_catalog_entries.kind = 'artist' THEN EXISTS ("
+      "SELECT 1 FROM library_catalog_entries tr WHERE tr.kind = 'track' AND tr.show_id = library_catalog_entries.id AND $childAudioLeaf"
       ') '
       'ELSE 1 END)',
     );
@@ -1660,7 +1705,7 @@ class LibraryRepository {
   Future<List<LibraryFileRow>> scannedVersions(int itemId) async {
     final files = _db.libraryFiles;
     final query = _db.select(files)
-      ..where((t) => t.itemId.equals(itemId) & t.role.equals(LibraryFileRoles.video))
+      ..where((t) => t.itemId.equals(itemId) & t.role.isIn([LibraryFileRoles.video, LibraryFileRoles.audio]))
       ..orderBy([(t) => OrderingTerm(expression: t.size, mode: OrderingMode.desc, nulls: NullsOrder.last)]);
     return query.get();
   }

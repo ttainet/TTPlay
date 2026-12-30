@@ -48,6 +48,8 @@ import '../../widgets/settings_builder.dart';
 import '../auth/account_qr_screen.dart';
 import '../auth/device_login_screen.dart';
 import '../downloads/downloads_screen.dart';
+import '../../aggregator/aggregator_provider.dart';
+import '../aggregator/aggregator_sources_screen.dart';
 import '../iptv/iptv_sources_screen.dart';
 import '../profile/profile_detail_screen.dart';
 import '../storage/desktop_sources_hub_screen.dart';
@@ -522,6 +524,22 @@ class _DesktopFlatSettingsViewState extends State<DesktopFlatSettingsView> {
                 subtitle: sub,
                 actionLabel: '管理直播源',
                 onPressed: () => _pushPage(ctx, title: 'IPTV 直播源', builder: (_) => const IptvSourcesScreen()),
+              );
+            },
+          ),
+          _FlatItemSpec(
+            keywords: '聚合源 点播 tvbox 多仓 单仓 采集 影视仓',
+            builder: (ctx) {
+              final aggCount = _maybeWatch<AggregatorProvider>(ctx)?.enabledSources.length ?? 0;
+              final sub = aggCount > 0
+                  ? '已启用 $aggCount 个聚合点播源（独立于媒体库，配置云端同步）'
+                  : '管理 TVBox 多仓 / 单仓与标准采集点播源';
+              return _DesktopActionRow(
+                icon: Symbols.movie_filter_rounded,
+                title: '聚合点播源（TVBox 多仓 / 采集接口）',
+                subtitle: sub,
+                actionLabel: '管理聚合源',
+                onPressed: () => _pushPage(ctx, title: '管理聚合源', builder: (_) => const AggregatorSourcesScreen()),
               );
             },
           ),

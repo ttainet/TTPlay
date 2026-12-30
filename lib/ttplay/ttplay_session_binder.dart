@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' show Variable;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import '../aggregator/aggregator_provider.dart';
 import '../iptv/iptv_provider.dart';
 import '../library/deterministic_keys.dart';
 import '../library/local_library_client.dart';
@@ -85,6 +86,7 @@ class TtplaySessionBinder extends ChangeNotifier {
 
   MultiServerProvider? _multiServerProvider;
   IptvProvider? _iptvProvider;
+  AggregatorProvider? _aggregatorProvider;
   TtplayApiClient? _apiClient;
   TtplayAdminService? _adminService;
   MemberSyncOutbox? _watchOutbox;
@@ -217,6 +219,24 @@ class TtplaySessionBinder extends ChangeNotifier {
     }
   }
 
+  void attachAggregatorProvider(AggregatorProvider provider) {
+    _aggregatorProvider = provider;
+    final session = sessionController.selfHostedSession;
+    if (sessionController.isSelfHosted && session != null) {
+      unawaited(provider.setSessionScope(isSelfHosted: true, accountScopeKey: accountScopeKeyFor(session)));
+    } else {
+      unawaited(_restoreOfflineAggregatorScope(provider));
+    }
+  }
+
+  Future<void> _restoreOfflineAggregatorScope(AggregatorProvider provider) async {
+    final row = await localLibraryClient.repository.database
+        .customSelect('SELECT scope FROM member_sync_active WHERE singleton=1')
+        .getSingleOrNull();
+    if (_disposed || sessionController.isSelfHosted || _aggregatorProvider != provider) return;
+    await provider.setSessionScope(isSelfHosted: false, accountScopeKey: row?.read<String>('scope'));
+  }
+
   Future<void> _restoreOfflineIptvScope(IptvProvider provider) async {
     final row = await localLibraryClient.repository.database
         .customSelect('SELECT scope FROM member_sync_active WHERE singleton=1')
@@ -233,6 +253,7 @@ class TtplaySessionBinder extends ChangeNotifier {
     if (_disposed) return;
     _syncGeneration++;
     unawaited(_iptvProvider?.setSessionScope(isSelfHosted: true, accountScopeKey: accountScopeKeyFor(session)));
+    unawaited(_aggregatorProvider?.setSessionScope(isSelfHosted: true, accountScopeKey: accountScopeKeyFor(session)));
     if (_isMediaLibraryV1(session)) {
       final removedDirect = _directCloudExternalServerIds;
       _apiClient = null;
@@ -292,6 +313,7 @@ class TtplaySessionBinder extends ChangeNotifier {
     if (sessionController.isSelfHosted && sessionController.selfHostedSession != null) {
       final session = sessionController.selfHostedSession!;
       unawaited(_iptvProvider?.setSessionScope(isSelfHosted: true, accountScopeKey: accountScopeKeyFor(session)));
+      unawaited(_aggregatorProvider?.setSessionScope(isSelfHosted: true, accountScopeKey: accountScopeKeyFor(session)));
       final sessionKey = _sessionKeyFor(session);
       if (_isMediaLibraryV1(session)) {
         final needsRebind = _cloudProjectionEngine == null || _boundSessionKey != sessionKey || _primaryClient != null;
@@ -892,6 +914,7 @@ class TtplaySessionBinder extends ChangeNotifier {
     _boundSessionKey = null;
     _lastExternalRefreshError = null;
     unawaited(_iptvProvider?.setSessionScope(isSelfHosted: false, accountScopeKey: retainedScope));
+    unawaited(_aggregatorProvider?.setSessionScope(isSelfHosted: false, accountScopeKey: retainedScope));
     serverManager.clearSelfHostedServers();
     if (!primaryRegistered) {
       staleApi?.close();
@@ -927,6 +950,7 @@ class TtplaySessionBinder extends ChangeNotifier {
     _disposed = true;
     _multiServerProvider = null;
     _iptvProvider = null;
+    _aggregatorProvider = null;
     _cancelCloudSyncTimers();
     _cloudProjectionEngine?.stopListeningEvents();
     _cloudScanRunner?.removeListener(_handleCloudRunnerChanged);

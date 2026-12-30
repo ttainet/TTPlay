@@ -15,6 +15,7 @@ import (
 	"ttplay/media_library/internal/db"
 	"ttplay/media_library/internal/library"
 	"ttplay/media_library/internal/metadata"
+	"ttplay/media_library/internal/musicmeta"
 )
 
 const (
@@ -387,9 +388,17 @@ func (s *Server) serveRemoteArtwork(w http.ResponseWriter, r *http.Request) {
 	maxAgeSec := 2592000
 
 	if src == "" && workKey != "" {
-		res, err := s.Meta.ResolveWorkArtwork(r.Context(), workKey, artType, fallback, lang)
+		var (
+			res metadata.ResolvedWorkArtwork
+			err error
+		)
+		if _, _, _, isMusic := musicmeta.ParseMusicArtworkWorkKey(workKey); isMusic && s.MusicMeta != nil {
+			res, err = s.MusicMeta.ResolveMusicArtwork(r.Context(), workKey, artType, lang)
+		} else {
+			res, err = s.Meta.ResolveWorkArtwork(r.Context(), workKey, artType, fallback, lang)
+		}
 		if err != nil {
-			if errors.Is(err, metadata.ErrNotFound) {
+			if errors.Is(err, metadata.ErrNotFound) || errors.Is(err, musicmeta.ErrNotFound) {
 				w.Header().Set("Cache-Control", "public, max-age=3600")
 			}
 			writeMappedError(w, r, err)

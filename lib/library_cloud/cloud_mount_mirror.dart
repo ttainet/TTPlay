@@ -247,6 +247,10 @@ class CloudMountMirror {
       for (final f in src.folders)
         if (f.path.trim().isNotEmpty && f.path.trim() != '/') f.path.trim(),
     ];
+    final musicIncludePaths = [
+      for (final raw in (cred['music_include_paths'] as List?) ?? const [])
+        if ('$raw'.trim().isNotEmpty && '$raw'.trim() != '/') '$raw'.trim(),
+    ];
     final autoIncremental = cred['auto_incremental_scan'] == true;
     final rawInterval = (cred['auto_incremental_interval_minutes'] as num?)?.toInt();
     final autoIntervalMinutes = (rawInterval != null && rawInterval >= 1)
@@ -270,6 +274,7 @@ class CloudMountMirror {
           MountKeys.autoIncrementalScan: autoIncremental,
           MountKeys.autoIncrementalIntervalMinutes: autoIntervalMinutes,
           if (includePaths.isNotEmpty) MountKeys.includePaths: includePaths,
+          if (musicIncludePaths.isNotEmpty) MountKeys.musicIncludePaths: musicIncludePaths,
         },
         secrets: {
           if ((cred['password'] as String?)?.isNotEmpty == true) MountKeys.secretPassword: cred['password'] as String,
@@ -298,6 +303,7 @@ class CloudMountMirror {
           MountKeys.autoIncrementalScan: autoIncremental,
           MountKeys.autoIncrementalIntervalMinutes: autoIntervalMinutes,
           if (includePaths.isNotEmpty) MountKeys.includePaths: includePaths,
+          if (musicIncludePaths.isNotEmpty) MountKeys.musicIncludePaths: musicIncludePaths,
         },
         secrets: {
           if ((cred['password'] as String?)?.isNotEmpty == true) MountKeys.secretPassword: cred['password'] as String,
@@ -324,6 +330,7 @@ class CloudMountMirror {
           MountKeys.autoIncrementalIntervalMinutes: autoIntervalMinutes,
           if (requestIntervalMs != null && requestIntervalMs > 0) MountKeys.requestIntervalMs: requestIntervalMs,
           if (includePaths.isNotEmpty) MountKeys.includePaths: includePaths,
+          if (musicIncludePaths.isNotEmpty) MountKeys.musicIncludePaths: musicIncludePaths,
         },
         secrets: {MountKeys.secretCookie: cookie},
       );

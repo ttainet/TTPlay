@@ -141,6 +141,7 @@ import 'video_player/open_http_503_watchdog.dart';
 import 'video_player/open_failure_log.dart';
 import 'video_player/live_tv_session_args.dart';
 import 'video_player/live_tv_session_state.dart';
+import 'video_player/standalone_vod_args.dart';
 import 'video_player/tv_background_suspend_policy.dart';
 import 'video_player/tv_background_suspend_state.dart';
 import 'video_player/playback_diagnostics_logger.dart';
@@ -529,7 +530,12 @@ class VideoPlayerScreen extends StatefulWidget {
   /// state (see [LiveTvSessionArgs]).
   final LiveTvSessionArgs? live;
 
+  /// Present when playing standalone VOD outside [MultiServerProvider] / Media
+  /// Library (e.g. Aggregator VOD sources).
+  final StandaloneVodArgs? vod;
+
   bool get isLive => live != null;
+  bool get isStandaloneVod => vod != null && !isLive;
 
   const VideoPlayerScreen({
     super.key,
@@ -544,6 +550,7 @@ class VideoPlayerScreen extends StatefulWidget {
     this.selectedQualityPreset,
     this.selectedAudioStreamId,
     this.live,
+    this.vod,
     this.initialPosition,
     this.strictMediaSelection = false,
     this.isLaunchCurrent,
@@ -1164,7 +1171,7 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     _eofRecovery.clearPark();
     // Mounted playback records history at its first frame. Startup commits
     // the resolved session before the storage proxy has opened the file.
-    if (!session.isOffline && session.metadata.serverId != LocalLibraryClient.localServerId) {
+    if (!widget.isStandaloneVod && !session.isOffline && session.metadata.serverId != LocalLibraryClient.localServerId) {
       unawaited(LocalPlaybackHistory.recordPlayback(session.metadata));
     }
   }
@@ -1809,7 +1816,33 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
       // and the reads below.
       // Skipped for live TV (has its own tune path — only the quality preset
       // is resolved below) and offline (its own branch in _startPlayback).
-      if (!widget.isLive && !_offlineLibraryMode) {
+      if (widget.isStandaloneVod) {
+        _serverSupportsTranscoding = false;
+        _selectedQualityPreset = TranscodeQualityPreset.original;
+        _selectedStreamQuality = StreamQuality.original;
+        _playbackDataFuture = widget.vod!.resolvePlayback(
+          PlaybackInitializationOptions(
+            metadata: _currentMetadata,
+            selectedMediaIndex: _effectiveSelectedMediaIndex,
+            selectedMediaSourceId: _requestedMediaSourceId,
+            preferredVersionSignature: widget.preferredVersionSignature,
+            qualityPreset: _selectedQualityPreset,
+            streamQuality: _selectedStreamQuality,
+            selectedAudioStreamId: _selectedAudioStreamId,
+            preferredAudioTrack: _preferredAudioTrack,
+            preferredSubtitleTrack: initialNegotiationSubtitlePref,
+            sessionIdentifier: _playbackSessionIdentifier,
+            transcodeSessionId: _playbackTranscodeSessionId,
+            startPosition: resolveOpenResumePosition(
+              requested: widget.initialPosition,
+              shuffleFromBeginning: false,
+              viewOffsetMs: _currentMetadata.viewOffsetMs,
+              durationMs: _currentMetadata.durationMs,
+            ),
+          ),
+        );
+        _playbackDataFuture!.ignore();
+      } else if (!widget.isLive && !_offlineLibraryMode) {
         // Backend-neutral lookup so Jellyfin items also flow through here.
         // Plex-specific transcoder caching is gated on capabilities below;
         // Jellyfin's `streamHeaders` is empty because it embeds api_key in
@@ -3494,10 +3527,34 @@ class VideoPlayerScreenState extends State<VideoPlayerScreen>
     return completer.future;
   }
 
+  int _lastStandaloneProgressReportAtMs = 0;
+
+  void _reportStandaloneVodProgress({Duration? positionOverride, bool force = false}) {
+    final onProgress = widget.vod?.onProgress;
+    final currentPlayer = player;
+    if (onProgress == null || currentPlayer == null || !_firstFrame.rendered) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (!force && nowMs - _lastStandaloneProgressReportAtMs < 10000) return;
+    final pos = positionOverride ?? currentPlayer.state.position;
+    final dur = currentPlayer.state.duration;
+    if (pos <= Duration.zero) return;
+    _lastStandaloneProgressReportAtMs = nowMs;
+    final reportedMeta = _playbackSession?.metadata ?? _currentMetadata;
+    try {
+      onProgress(metadata: reportedMeta, mediaIndex: _effectiveSelectedMediaIndex, position: pos, duration: dur);
+    } catch (e, st) {
+      appLogger.d('Standalone VOD progress callback failed', error: e, stackTrace: st);
+    }
+  }
+
   Future<void> _sendStoppedProgressOnce({Duration? positionOverride}) {
     if (widget.isLive) {
       _stopLiveTimelineUpdates();
       return _sendLiveTimeline('stopped');
+    }
+    if (widget.isStandaloneVod) {
+      _reportStandaloneVodProgress(positionOverride: positionOverride, force: true);
+      return Future<void>.value();
     }
 
     final tracker = _progressTracker;

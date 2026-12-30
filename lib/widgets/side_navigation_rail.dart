@@ -22,6 +22,7 @@ import 'package:provider/provider.dart';
 import '../focus/dpad_navigator.dart';
 import '../focus/focus_memory_tracker.dart';
 import '../focus/input_mode_tracker.dart';
+import '../aggregator/aggregator_provider.dart';
 import '../iptv/iptv_models.dart';
 import '../iptv/iptv_provider.dart';
 import '../media/media_item.dart';
@@ -517,7 +518,9 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
 
   static const _kHome = 'home';
   static const _kExplore = 'explore';
+  static const _kMusic = 'music';
   static const _kIptv = 'iptv';
+  static const _kAggregator = 'aggregator';
   static const _kNowPlaying = 'nowPlaying';
   static const _kLibraries = 'libraries';
   static const _kSearch = 'search';
@@ -732,6 +735,8 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
           }
         }
         return _kLibraries;
+      case NavigationTabId.music:
+        return _kMusic;
       case NavigationTabId.search:
         return _kSearch;
       case NavigationTabId.downloads:
@@ -745,6 +750,8 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
         if (activeId == null) return null;
         final key = _iptvSourceFocusKey(activeId);
         return _mountedFocusNodeFor(key) != null ? key : null;
+      case NavigationTabId.aggregator:
+        return _kAggregator;
     }
   }
 
@@ -778,15 +785,19 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
     required bool hasLiveTv,
     required bool hasNowPlaying,
     required bool hasExplore,
+    required bool hasMusic,
     required List<IptvSource> iptvSources,
+    required bool hasAggregator,
   }) {
     return {
       _kHome,
       if (hasNowPlaying) _kNowPlaying,
       _kLibraries,
+      if (hasMusic) _kMusic,
       if (hasExplore) _kExplore,
       _kSearch,
       for (final src in iptvSources) _iptvSourceFocusKey(src.id),
+      if (hasAggregator) _kAggregator,
       if (_showDownloads) _kDownloads,
       _kSettings,
       _kReconnect,
@@ -847,7 +858,9 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
     required bool hasLiveTv,
     required bool hasNowPlaying,
     required bool hasExplore,
+    required bool hasMusic,
     required List<IptvSource> iptvSources,
+    required bool hasAggregator,
     required bool isCollapsed,
   }) {
     return [
@@ -867,13 +880,18 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
           ],
         ],
         ..._focusKeysForLibraryRows(remoteRows),
+        if (hasMusic) _kMusic,
         if (hasLiveTv) 'liveTv',
         if (hasExplore) _kExplore,
         for (final src in iptvSources) _iptvSourceFocusKey(src.id),
+        if (hasAggregator) _kAggregator,
         _kSearch,
       ],
-      if (widget.isOfflineMode)
+      if (widget.isOfflineMode) ...[
+        if (hasMusic) _kMusic,
         for (final src in iptvSources) _iptvSourceFocusKey(src.id),
+        if (hasAggregator) _kAggregator,
+      ],
       if (_showDownloads) _kDownloads,
       _kSettings,
     ];
@@ -1057,6 +1075,7 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
     final activeIptvSourceId = iptvProvider?.activeSource?.id;
     _iptvSources = iptvSources;
     _activeIptvSourceId = activeIptvSourceId;
+    final hasAggregator = context.watch<AggregatorProvider?>()?.hasSources ?? false;
     // Nullable watch: rail tests (and any host without the profile session
     // scope) simply never show the Now Playing item. TV-only — it is the
     // way back into the now-playing screen there; desktop already has the
@@ -1072,10 +1091,12 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
         FullscreenStateManager(),
         SettingsService.instance.listenable(SettingsService.groupLibrariesByServer),
         SettingsService.instance.listenable(SettingsService.showExploreTab),
+        SettingsService.instance.listenable(SettingsService.showMusicTab),
         SettingsService.instance.listenable(SettingsService.librariesSectionExpanded),
       ]),
       builder: (context, _) {
         final hasExplore = hasExploreSource && SettingsService.instance.read(SettingsService.showExploreTab);
+        final hasMusic = SettingsService.instance.read(SettingsService.showMusicTab);
         // Each server is a sibling of the default library, even when it is
         // the only server. This structure is independent of the old grouping preference.
         const showServerHeaders = false;
@@ -1129,7 +1150,9 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
             hasLiveTv: hasLiveTv,
             hasNowPlaying: nowPlayingTrack != null,
             hasExplore: hasExplore,
+            hasMusic: hasMusic,
             iptvSources: iptvSources,
+            hasAggregator: hasAggregator,
           ),
         );
         final focusOrder = _buildFocusOrder(
@@ -1140,7 +1163,9 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
           hasLiveTv: hasLiveTv,
           hasNowPlaying: nowPlayingTrack != null,
           hasExplore: hasExplore,
+          hasMusic: hasMusic,
           iptvSources: iptvSources,
+          hasAggregator: hasAggregator,
           isCollapsed: isCollapsed,
         );
         _debugAssertUniqueFocusOrder(focusOrder);
@@ -1284,6 +1309,18 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
                                               _buildLibraryItem(row.section, row.library, t),
                                         ],
                                       ),
+                                      if (hasMusic) ...[
+                                        _buildNavItem(
+                                          icon: Symbols.library_music_rounded,
+                                          selectedIcon: Symbols.library_music_rounded,
+                                          label: LocaleSettings.currentLocale.languageCode == 'zh' ? '音乐' : 'Music',
+                                          isSelected: widget.selectedTab == NavigationTabId.music,
+                                          onTap: () => widget.onDestinationSelected(NavigationTabId.music),
+                                          focusNode: _focusTracker.get(_kMusic),
+                                          isCollapsed: isCollapsed,
+                                        ),
+                                        SizedBox(height: _navGap(context)),
+                                      ],
                                       if (context.watch<MultiServerProvider>().hasLiveTv) ...[
                                         _buildNavItem(
                                           icon: Symbols.live_tv_rounded,
@@ -1315,6 +1352,18 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
                                           activeSourceId: activeIptvSourceId,
                                           iptvProvider: iptvProvider,
                                         ),
+                                      if (hasAggregator) ...[
+                                        _buildNavItem(
+                                          icon: Symbols.movie_filter_rounded,
+                                          selectedIcon: Symbols.movie_filter_rounded,
+                                          label: LocaleSettings.currentLocale.languageCode == 'zh' ? '聚合源' : 'VOD Hub',
+                                          isSelected: widget.selectedTab == NavigationTabId.aggregator,
+                                          onTap: () => widget.onDestinationSelected(NavigationTabId.aggregator),
+                                          focusNode: _focusTracker.get(_kAggregator),
+                                          isCollapsed: isCollapsed,
+                                        ),
+                                        SizedBox(height: _navGap(context)),
+                                      ],
                                       _buildNavItem(
                                         icon: Symbols.search_rounded,
                                         selectedIcon: Symbols.search_rounded,
@@ -1326,6 +1375,18 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
                                       ),
                                       SizedBox(height: _navGap(context)),
                                     ],
+                                    if (widget.isOfflineMode && hasMusic) ...[
+                                      _buildNavItem(
+                                        icon: Symbols.library_music_rounded,
+                                        selectedIcon: Symbols.library_music_rounded,
+                                        label: LocaleSettings.currentLocale.languageCode == 'zh' ? '音乐' : 'Music',
+                                        isSelected: widget.selectedTab == NavigationTabId.music,
+                                        onTap: () => widget.onDestinationSelected(NavigationTabId.music),
+                                        focusNode: _focusTracker.get(_kMusic),
+                                        isCollapsed: isCollapsed,
+                                      ),
+                                      SizedBox(height: _navGap(context)),
+                                    ],
                                     if (widget.isOfflineMode && iptvSources.isNotEmpty)
                                       ..._buildIptvNavItems(
                                         isCollapsed: isCollapsed,
@@ -1333,6 +1394,18 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
                                         activeSourceId: activeIptvSourceId,
                                         iptvProvider: iptvProvider,
                                       ),
+                                    if (widget.isOfflineMode && hasAggregator) ...[
+                                      _buildNavItem(
+                                        icon: Symbols.movie_filter_rounded,
+                                        selectedIcon: Symbols.movie_filter_rounded,
+                                        label: LocaleSettings.currentLocale.languageCode == 'zh' ? '聚合源' : 'VOD Hub',
+                                        isSelected: widget.selectedTab == NavigationTabId.aggregator,
+                                        onTap: () => widget.onDestinationSelected(NavigationTabId.aggregator),
+                                        focusNode: _focusTracker.get(_kAggregator),
+                                        isCollapsed: isCollapsed,
+                                      ),
+                                      SizedBox(height: _navGap(context)),
+                                    ],
                                     // Downloads (hidden on TV — limited local
                                     // storage, streaming-first)
                                     if (_showDownloads) ...[

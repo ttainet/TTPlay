@@ -725,6 +725,10 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
         // Live reports through [_sendLiveTimeline] alone; Discord and the
         // trackers were never started for it.
         if (widget.isLive) return;
+        if (widget.isStandaloneVod) {
+          _reportStandaloneVodProgress(positionOverride: position);
+          return;
+        }
         DiscordRPCService.instance.updatePosition(position);
         TrackerCoordinator.instance.updatePosition(position);
         // Keep the trackers' known duration current — mpv only emits on the
@@ -734,7 +738,7 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
       }),
     );
 
-    if (!widget.isLive) {
+    if (!widget.isLive && !widget.isStandaloneVod) {
       // Listen to playback rate changes for Discord Rich Presence
       _mediaControlSubscriptions.add(
         currentPlayer.streams.rate.listen((rate) {
@@ -900,19 +904,27 @@ extension _VideoPlayerPlaybackServiceMethods on VideoPlayerScreenState {
       player?.updateFrame();
     }
 
-    // Send timeline update when playback state changes
-    _progressTracker?.sendProgress(isPlaying ? 'playing' : 'paused');
+    if (widget.isStandaloneVod) {
+      if (!isPlaying) {
+        _reportStandaloneVodProgress(force: true);
+      }
+    } else {
+      // Send timeline update when playback state changes
+      _progressTracker?.sendProgress(isPlaying ? 'playing' : 'paused');
+    }
 
     // Update OS media controls playback state
     _mediaControls.pushPlaybackState();
 
     // Update Discord Rich Presence + real-time trackers
-    if (isPlaying) {
-      DiscordRPCService.instance.resumePlayback();
-      TrackerCoordinator.instance.resumePlayback();
-    } else {
-      DiscordRPCService.instance.pausePlayback();
-      TrackerCoordinator.instance.pausePlayback();
+    if (!widget.isStandaloneVod && !widget.isLive) {
+      if (isPlaying) {
+        DiscordRPCService.instance.resumePlayback();
+        TrackerCoordinator.instance.resumePlayback();
+      } else {
+        DiscordRPCService.instance.pausePlayback();
+        TrackerCoordinator.instance.pausePlayback();
+      }
     }
 
     // Update auto-PiP readiness

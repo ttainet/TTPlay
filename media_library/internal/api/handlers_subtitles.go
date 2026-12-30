@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"ttplay/media_library/internal/security"
 	"ttplay/media_library/internal/subtitles"
 )
 
@@ -49,6 +50,7 @@ func (s *Server) handleSubtitlesSearch(w http.ResponseWriter, r *http.Request) {
 		Season:        season,
 		Episode:       episode,
 		Provider:      strings.TrimSpace(q.Get("provider")),
+		Refresh:       parseBoolQuery(r, "refresh"),
 	}
 	if req.Query == "" && req.FileName == "" && req.Title == "" && req.OriginalTitle == "" && req.ImdbID == "" && req.TmdbID == "" {
 		writeErrCode(w, r, http.StatusBadRequest, "invalid_input", "at least one subtitle search parameter is required")
@@ -83,6 +85,7 @@ func (s *Server) handleSubtitlesDownload(w http.ResponseWriter, r *http.Request)
 		writeErrCode(w, r, http.StatusBadRequest, "invalid_input", "token is required")
 		return
 	}
+	req.Refresh = req.Refresh || parseBoolQuery(r, "refresh")
 
 	res, err := s.Sub.Download(r.Context(), req)
 	if err != nil {
@@ -118,4 +121,46 @@ func writeSubtitleError(w http.ResponseWriter, r *http.Request, err error) {
 	default:
 		writeErrCode(w, r, http.StatusInternalServerError, "internal_error", err.Error())
 	}
+}
+
+func (s *Server) handleAdminSubtitleStats(w http.ResponseWriter, r *http.Request) {
+	if s.Sub == nil {
+		writeErrCode(w, r, http.StatusServiceUnavailable, "unavailable", "subtitle service unavailable")
+		return
+	}
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"code":  0,
+		"stats": s.Sub.CacheStats(),
+	})
+}
+
+func (s *Server) handleAdminClearSubtitleCache(w http.ResponseWriter, r *http.Request) {
+	if s.Sub == nil {
+		writeErrCode(w, r, http.StatusServiceUnavailable, "unavailable", "subtitle service unavailable")
+		return
+	}
+	p := AdminPrincipalFromContext(r.Context())
+	var req struct {
+		Scope string `json:"scope"`
+	}
+	_ = decodeOptionalJSON(w, r, &req)
+	deleted, stats, err := s.Sub.ClearCache(req.Scope)
+	if err != nil {
+		writeSubtitleError(w, r, err)
+		return
+	}
+	_ = security.WriteAudit(s.Store, security.AuditEntry{
+		ActorType:  "admin",
+		ActorID:    p.AdminID,
+		Action:     "admin.subtitle_cache_cleared",
+		TargetType: "subtitle_cache",
+		TargetID:   firstNonEmpty(strings.TrimSpace(req.Scope), "all"),
+		Detail:     map[string]any{"deleted": deleted},
+		IP:         s.clientIP(r),
+	})
+	writeJSON(w, r, http.StatusOK, map[string]any{
+		"code":    0,
+		"deleted": deleted,
+		"stats":   stats,
+	})
 }

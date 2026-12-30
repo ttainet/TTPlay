@@ -220,6 +220,7 @@ class MountFoldersCard extends StatelessWidget {
     required this.addLabel,
     this.onAdd,
     this.onRemove,
+    this.onScanDir,
     this.icon = Symbols.folder_rounded,
   });
 
@@ -229,6 +230,7 @@ class MountFoldersCard extends StatelessWidget {
   final String addLabel;
   final VoidCallback? onAdd;
   final void Function(String path)? onRemove;
+  final void Function(String path)? onScanDir;
   final IconData icon;
 
   @override
@@ -297,6 +299,18 @@ class MountFoldersCard extends StatelessWidget {
                               overflow: TextOverflow.ellipsis,
                             ),
                           ),
+                          if (onScanDir != null)
+                            FocusableButton(
+                              onPressed: () => onScanDir!(dir),
+                              child: IconButton(
+                                tooltip: '扫描此目录',
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                icon: const AppIcon(Symbols.sync_rounded, size: 17),
+                                onPressed: () => onScanDir!(dir),
+                              ),
+                            ),
                           FocusableButton(
                             onPressed: onRemove == null ? null : () => onRemove!(dir),
                             child: IconButton(

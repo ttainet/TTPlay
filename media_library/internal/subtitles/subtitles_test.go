@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 	"golang.org/x/text/encoding/unicode"
@@ -347,5 +348,140 @@ func TestAllFourProvidersSearchDownloadAndCache(t *testing.T) {
 	// Connection test for Assrt
 	if _, msg, err := svc.TestProviderConnection(ctx, ProviderAssrt, ProviderTestOverrides{}); err != nil || msg == "" {
 		t.Fatalf("expected assrt connection test pass, msg=%q err=%v", msg, err)
+	}
+}
+
+func TestSubtitleDiskGzipCacheSearchFallbackAndCleanup(t *testing.T) {
+	var failUpstream atomic.Bool
+	var returnEmpty atomic.Bool
+	var searchHits atomic.Int32
+	var dlHits atomic.Int32
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		switch r.URL.Path {
+		case "/xunlei":
+			searchHits.Add(1)
+			if returnEmpty.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": []map[string]any{
+					{"cid": "c1", "url": srv.URL + "/sub.srt", "ext": "srt", "name": "Movie.chs.srt"},
+				},
+			})
+		case "/sub.srt":
+			dlHits.Add(1)
+			_, _ = w.Write([]byte("1\n00:00:01,000 --> 00:00:02,000\n永久磁盘字幕\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	st := openTestStore(t)
+	trueVal := true
+	falseVal := false
+	xlBase := srv.URL + "/xunlei"
+	if _, err := st.UpdateServerSettings(db.ServerSettingsUpdate{
+		XunleiSubEnabled:     &trueVal,
+		XunleiSubAPIBase:     &xlBase,
+		AssrtEnabled:         &falseVal,
+		SubDLEnabled:         &falseVal,
+		OpenSubtitlesEnabled: &falseVal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(st)
+	svc.allowLoopbackDownloads = true
+	now := int64(1_800_000_000_000)
+	svc.SetNowFunc(func() int64 { return now })
+	ctx := context.Background()
+
+	// 1. Empty search results must NOT be cached.
+	returnEmpty.Store(true)
+	emptyRes, err := svc.Search(ctx, SearchRequest{Title: "EmptyTest", Kind: "movie", Language: "zh"})
+	if err != nil || len(emptyRes.Candidates) != 0 || emptyRes.Cached {
+		t.Fatalf("unexpected empty search result: %+v err=%v", emptyRes, err)
+	}
+	returnEmpty.Store(false)
+	res1, err := svc.Search(ctx, SearchRequest{Title: "EmptyTest", Kind: "movie", Language: "zh"})
+	if err != nil || len(res1.Candidates) != 1 || res1.Cached || searchHits.Load() != 2 {
+		t.Fatalf("expected non-empty search after uncached empty search, got %+v hits=%d err=%v", res1, searchHits.Load(), err)
+	}
+
+	// 2. Download stores gzip file on disk, empty content_utf8 in SQLite, expires_at = 0.
+	tok := res1.Candidates[0].DownloadToken
+	dl1, err := svc.Download(ctx, DownloadRequest{Provider: ProviderXunlei, Token: tok, Language: "zh"})
+	if err != nil || dl1.Cached || dl1.Content == "" {
+		t.Fatalf("download failed: %+v err=%v", dl1, err)
+	}
+	var inlineContent string
+	var fileExp int64
+	if err := st.ReadDB().QueryRow(`SELECT content_utf8, expires_at FROM subtitle_file_cache LIMIT 1`).Scan(&inlineContent, &fileExp); err != nil {
+		t.Fatal(err)
+	}
+	if inlineContent != "" || fileExp != 0 {
+		t.Fatalf("expected empty inline SQLite content and expires_at=0, got len=%d exp=%d", len(inlineContent), fileExp)
+	}
+
+	// 3. Stale search fallback when soft-expired (7h > 6h TTL, within 7d retention) & upstream fails on !refresh, while refresh=true returns error.
+	now = int64(1_800_000_000_000) + int64(7)*int64(time.Hour/time.Millisecond)
+	failUpstream.Store(true)
+	resStale, err := svc.Search(ctx, SearchRequest{Title: "EmptyTest", Kind: "movie", Language: "zh"})
+	if err != nil || !resStale.Cached || len(resStale.Candidates) != 1 {
+		t.Fatalf("expected stale subtitle search fallback, got %+v err=%v", resStale, err)
+	}
+	if _, err := svc.Search(ctx, SearchRequest{Title: "EmptyTest", Kind: "movie", Language: "zh", Refresh: true}); err == nil {
+		t.Fatal("expected Refresh=true to fail when upstream is down")
+	}
+
+	// 4. Even 365 days later & after CleanupExpiredCache (which prunes >7d search cache), subtitle file stays cached permanently on disk.
+	failUpstream.Store(false)
+	now = int64(1_800_000_000_000) + int64(365)*24*int64(time.Hour/time.Millisecond)
+	if err := svc.CleanupExpiredCache(); err != nil {
+		t.Fatal(err)
+	}
+	dl2, err := svc.Download(ctx, DownloadRequest{Provider: ProviderXunlei, Token: tok, Language: "zh"})
+	if err != nil || !dl2.Cached || dl2.Content != dl1.Content || dlHits.Load() != 1 {
+		t.Fatalf("expected permanent disk subtitle cache hit after 365d, got cached=%v hits=%d err=%v", dl2.Cached, dlHits.Load(), err)
+	}
+	failUpstream.Store(true)
+
+	// 5. Refresh=true download failure must keep existing cached file intact.
+	if _, err := svc.Download(ctx, DownloadRequest{Provider: ProviderXunlei, Token: tok, Language: "zh", Refresh: true}); err == nil {
+		t.Fatal("expected Refresh=true download to fail when upstream is down")
+	}
+	dlStillThere, err := svc.Download(ctx, DownloadRequest{Provider: ProviderXunlei, Token: tok, Language: "zh"})
+	if err != nil || !dlStillThere.Cached || dlStillThere.Content != dl1.Content {
+		t.Fatalf("expected existing cached subtitle preserved, got %+v err=%v", dlStillThere, err)
+	}
+
+	// 6. Legacy SQLite row lazy migration to disk gzip.
+	legacyKey := buildFileCacheKey(ProviderXunlei, "legacy-tok", 0, 0, "zh")
+	if _, err := st.DB().Exec(`INSERT INTO subtitle_file_cache(cache_key,provider,filename,format,language,sha256,content_utf8,fetched_at,expires_at)
+		VALUES (?,'xunlei','legacy.srt','srt','zh','abc','legacy-body',100,200)`, legacyKey); err != nil {
+		t.Fatal(err)
+	}
+	if gotLegacy, ok := svc.loadFileCache(legacyKey); !ok || gotLegacy.Content != "legacy-body" {
+		t.Fatalf("expected legacy subtitle row to load, got ok=%v sub=%+v", ok, gotLegacy)
+	}
+	if !db.CacheFileExists(db.SubtitleFilePath(st.DataDir(), legacyKey)) {
+		t.Fatal("expected legacy subtitle row to lazily migrate to disk gzip")
+	}
+
+	// 7. Stats & ClearCache cleans disk files.
+	stats := svc.CacheStats()
+	if stats.Files != 2 || stats.DiskBytes == 0 {
+		t.Fatalf("unexpected subtitle CacheStats: %+v", stats)
+	}
+	if _, after, err := svc.ClearCache("all"); err != nil || after.Files != 0 || after.DiskBytes != 0 {
+		t.Fatalf("expected ClearCache to remove disk files, got after=%+v err=%v", after, err)
 	}
 }

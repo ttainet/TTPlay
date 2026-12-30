@@ -166,8 +166,12 @@ class LibraryAccountState {
       final selection = config.remove('reportedFolderSelection') as Map?;
       if (selection == null) continue;
       final name = config.remove('reportedDisplayName') ?? row.data['display_name'];
-      for (final (key, field) in [('includePaths', 'includes'), ('excludePaths', 'excludes')]) {
-        final paths = selection[field] as List;
+      for (final (key, field) in [
+        ('includePaths', 'includes'),
+        ('excludePaths', 'excludes'),
+        ('musicIncludePaths', 'musicIncludes'),
+      ]) {
+        final paths = (selection[field] as List?) ?? const [];
         if (paths.isEmpty) {
           config.remove(key);
         } else {

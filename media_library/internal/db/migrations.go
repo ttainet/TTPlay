@@ -16,6 +16,9 @@ var driveSchema string
 //go:embed crash_schema.sql
 var crashSchema string
 
+//go:embed music_meta_schema.sql
+var musicMetaSchema string
+
 func ensureColumnTx(tx *sql.Tx, table, column, alterStmt string) error {
 	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
@@ -87,6 +90,59 @@ func migrateAccountLibraryScanStateTx(tx *sql.Tx) error {
 	return nil
 }
 
+func migrateAccountLibraryMusicTx(tx *sql.Tx) error {
+	var createSQL string
+	if err := tx.QueryRow(`SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='account_library_records'`).Scan(&createSQL); err != nil {
+		return err
+	}
+	if strings.Contains(createSQL, "'music'") {
+		return nil
+	}
+	if _, err := tx.Exec(`CREATE TABLE account_library_records_v17 (
+		revision INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		kind TEXT NOT NULL CHECK(kind IN ('media','mount','range','folder','credential','iptv','connection','scan_state','music')),
+		entity_key TEXT NOT NULL,
+		digest TEXT NOT NULL,
+		source_count INTEGER NOT NULL DEFAULT 0 CHECK(source_count>=0),
+		ciphertext TEXT NOT NULL,
+		deleted INTEGER NOT NULL CHECK((kind <> 'media' AND kind <> 'music') OR deleted=0),
+		updated_at INTEGER NOT NULL DEFAULT 0,
+		updated_by_device_id TEXT NOT NULL DEFAULT '',
+		UNIQUE(account_id, kind, entity_key)
+	)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO account_library_records_v17 (revision, account_id, kind, entity_key, digest, source_count, ciphertext, deleted, updated_at, updated_by_device_id)
+		SELECT revision, account_id, kind, entity_key, digest, source_count, ciphertext, deleted, updated_at, updated_by_device_id FROM account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`ALTER TABLE account_library_records_v17 RENAME TO account_library_records`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX idx_account_library_delta ON account_library_records(account_id,revision)`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE INDEX idx_account_library_updated ON account_library_records(account_id, updated_at DESC)`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func applyV17MigrationTx(tx *sql.Tx, nowMs int64) error {
+	if _, err := tx.Exec(musicMetaSchema); err != nil {
+		return err
+	}
+	if err := migrateAccountLibraryMusicTx(tx); err != nil {
+		return err
+	}
+	_, err := tx.Exec("INSERT INTO schema_migrations VALUES (17,'music_metadata_cache_and_sync',?)", nowMs)
+	return err
+}
+
 func (s *Store) runMigrations() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -101,13 +157,21 @@ func (s *Store) runMigrations() error {
 		return err
 	}
 	switch version {
+	case 17:
+		return tx.Commit()
 	case 16:
+		if err = applyV17MigrationTx(tx, s.NowMs()); err != nil {
+			return err
+		}
 		return tx.Commit()
 	case 15:
 		if err = migrateAccountLibraryScanStateTx(tx); err != nil {
 			return err
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
+			return err
+		}
+		if err = applyV17MigrationTx(tx, s.NowMs()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -122,6 +186,9 @@ func (s *Store) runMigrations() error {
 			return err
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
+			return err
+		}
+		if err = applyV17MigrationTx(tx, s.NowMs()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -142,6 +209,9 @@ func (s *Store) runMigrations() error {
 			return err
 		}
 		if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
+			return err
+		}
+		if err = applyV17MigrationTx(tx, s.NowMs()); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -197,6 +267,9 @@ func (s *Store) runMigrations() error {
 		return err
 	}
 	if _, err = tx.Exec("INSERT INTO schema_migrations VALUES (16,'account_library_scan_state',?)", s.NowMs()); err != nil {
+		return err
+	}
+	if err = applyV17MigrationTx(tx, s.NowMs()); err != nil {
 		return err
 	}
 	return tx.Commit()

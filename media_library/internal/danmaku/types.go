@@ -159,8 +159,9 @@ type CommentsResult struct {
 }
 
 type CacheStats struct {
-	Searches int64 `json:"searches"`
-	Comments int64 `json:"comments"`
+	Searches  int64 `json:"searches"`
+	Comments  int64 `json:"comments"`
+	DiskBytes int64 `json:"disk_bytes,omitempty"`
 }
 
 type ConfigView struct {

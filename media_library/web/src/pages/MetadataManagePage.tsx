@@ -35,6 +35,8 @@ export const MetadataManagePage: React.FC = () => {
   const { toast } = useApp();
   const [tables, setTables] = useState<InspectTableInfo[]>([]);
   const [imgCache, setImgCache] = useState<ImageCacheSummary>({ files: 0, bytes: 0 });
+  const [danmuDiskCache, setDanmuDiskCache] = useState<ImageCacheSummary>({ files: 0, bytes: 0 });
+  const [subDiskCache, setSubDiskCache] = useState<ImageCacheSummary>({ files: 0, bytes: 0 });
   const [selectedName, setSelectedName] = useState('');
   const activeTable = tables.find((t) => t.name === selectedName) ?? tables[0];
   const selected = activeTable?.name ?? '';
@@ -64,6 +66,8 @@ export const MetadataManagePage: React.FC = () => {
       if (request.signal.aborted) return;
       setTables(res.tables);
       setImgCache(res.image_cache);
+      setDanmuDiskCache(res.danmaku_cache ?? { files: 0, bytes: 0 });
+      setSubDiskCache(res.subtitle_cache ?? { files: 0, bytes: 0 });
     }).catch((err: Error) => {
       if (!request.signal.aborted) toast(err.message, 'error');
     }).finally(() => {
@@ -116,8 +120,11 @@ export const MetadataManagePage: React.FC = () => {
     if (clearing) return;
     setClearing(true);
     try {
-      const res = await api.clearMetaCache('all');
-      toast(`已清理 ${res.deleted} 条公共元数据缓存记录`, 'success');
+      const [metaRes, musicRes] = await Promise.all([
+        api.clearMetaCache('all'),
+        api.clearMusicCache('all'),
+      ]);
+      toast(`已清理 ${metaRes.deleted + musicRes.deleted} 条公共元数据缓存记录`, 'success');
       setClearModalOpen(false);
       setOffset(0);
       refresh();
@@ -183,10 +190,18 @@ export const MetadataManagePage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex-row" style={{ gap: 8 }}>
+        <div className="flex-row" style={{ gap: 8, flexWrap: 'wrap' }}>
           <span className="tag accent" style={{ padding: '6px 12px', fontSize: 12 }}>
             <HardDrive size={13} />
             海报缓存：{imgCache.files} 张 · {formatBytes(imgCache.bytes)}
+          </span>
+          <span className="tag" style={{ padding: '6px 12px', fontSize: 12 }}>
+            <HardDrive size={13} />
+            弹幕文件：{danmuDiskCache.files} 集 · {formatBytes(danmuDiskCache.bytes)}
+          </span>
+          <span className="tag" style={{ padding: '6px 12px', fontSize: 12 }}>
+            <HardDrive size={13} />
+            字幕文件：{subDiskCache.files} 份 · {formatBytes(subDiskCache.bytes)}
           </span>
           <button type="button" className="btn" onClick={refresh} disabled={tablesLoading}>
             <RefreshCw size={15} className={tablesLoading ? 'spin' : ''} />
@@ -290,8 +305,15 @@ export const MetadataManagePage: React.FC = () => {
                               style={{ fontSize: 11.5, padding: '2px 8px' }}
                               onClick={() => void openJson(col, row)}
                             >
-                              查看 JSON
+                              {col === 'content_utf8' ? '查看正文' : '查看 JSON'}
                             </button>
+                          </td>
+                        );
+                      }
+                      if (col === 'expires_at' && val === 0) {
+                        return (
+                          <td key={col}>
+                            <span className="tag success">永不过期</span>
                           </td>
                         );
                       }

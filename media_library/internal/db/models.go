@@ -5,16 +5,22 @@ const (
 	KindShow    = "show"
 	KindSeason  = "season"
 	KindEpisode = "episode"
+	KindArtist  = "artist"
+	KindAlbum   = "album"
+	KindTrack   = "track"
 
 	ShelfMovie       = "movie"
 	ShelfShow        = "show"
 	ShelfAnime       = "anime"
 	ShelfVariety     = "variety"
 	ShelfDocumentary = "documentary"
+	ShelfMusic       = "music"
 	ShelfPending     = "pending"
 
 	FileRoleVideo    = "video"
+	FileRoleAudio    = "audio"
 	FileRoleSubtitle = "subtitle"
+	FileRoleLyric    = "lyric"
 	FileRoleArtwork  = "artwork"
 	FileRoleNfo      = "nfo"
 
@@ -113,6 +119,25 @@ type ServerSettings struct {
 	DanmuSearchCacheHours      int     `json:"danmu_search_cache_hours"`
 	DanmuCommentCacheHours     int     `json:"danmu_comment_cache_hours"`
 	DanmuMaxComments           int     `json:"danmu_max_comments"`
+	MusicItunesEnabled         bool    `json:"music_itunes_enabled"`
+	MusicItunesAPIBase         string  `json:"music_itunes_api_base"`
+	MusicDeezerEnabled         bool    `json:"music_deezer_enabled"`
+	MusicDeezerAPIBase         string  `json:"music_deezer_api_base"`
+	MusicBrainzEnabled         bool    `json:"music_musicbrainz_enabled"`
+	MusicBrainzAPIBase         string  `json:"music_musicbrainz_api_base"`
+	MusicLrclibEnabled         bool    `json:"music_lrclib_enabled"`
+	MusicLrclibAPIBase         string  `json:"music_lrclib_api_base"`
+	MusicAudioDBEnabled        bool    `json:"music_audiodb_enabled"`
+	MusicAudioDBAPIBase        string  `json:"music_audiodb_api_base"`
+	MusicAudioDBAPIKeySet      bool    `json:"music_audiodb_api_key_set"`
+	MusicAudioDBAPIKeyMasked   string  `json:"music_audiodb_api_key_masked"`
+	MusicAudioDBAPIKey         string  `json:"-"`
+	MusicLastfmEnabled         bool    `json:"music_lastfm_enabled"`
+	MusicLastfmAPIBase         string  `json:"music_lastfm_api_base"`
+	MusicLastfmAPIKeySet       bool    `json:"music_lastfm_api_key_set"`
+	MusicLastfmAPIKeyMasked    string  `json:"music_lastfm_api_key_masked"`
+	MusicLastfmAPIKey          string  `json:"-"`
+	MusicCustomAPIBase         string  `json:"music_custom_api_base"`
 	AllowPublicMetadata        bool    `json:"allow_public_metadata"`
 	AllowFallbackMetadata      bool    `json:"allow_fallback_metadata"`
 	CustomRecognitionWords     string  `json:"custom_recognition_words"`
@@ -175,6 +200,23 @@ type ServerSettingsUpdate struct {
 	DanmuSearchCacheHours      *int     `json:"danmu_search_cache_hours,omitempty"`
 	DanmuCommentCacheHours     *int     `json:"danmu_comment_cache_hours,omitempty"`
 	DanmuMaxComments           *int     `json:"danmu_max_comments,omitempty"`
+	MusicItunesEnabled         *bool    `json:"music_itunes_enabled,omitempty"`
+	MusicItunesAPIBase         *string  `json:"music_itunes_api_base,omitempty"`
+	MusicDeezerEnabled         *bool    `json:"music_deezer_enabled,omitempty"`
+	MusicDeezerAPIBase         *string  `json:"music_deezer_api_base,omitempty"`
+	MusicBrainzEnabled         *bool    `json:"music_musicbrainz_enabled,omitempty"`
+	MusicBrainzAPIBase         *string  `json:"music_musicbrainz_api_base,omitempty"`
+	MusicLrclibEnabled         *bool    `json:"music_lrclib_enabled,omitempty"`
+	MusicLrclibAPIBase         *string  `json:"music_lrclib_api_base,omitempty"`
+	MusicAudioDBEnabled        *bool    `json:"music_audiodb_enabled,omitempty"`
+	MusicAudioDBAPIBase        *string  `json:"music_audiodb_api_base,omitempty"`
+	MusicAudioDBAPIKey         *string  `json:"music_audiodb_api_key,omitempty"`
+	ClearMusicAudioDBAPIKey    bool     `json:"clear_music_audiodb_api_key,omitempty"`
+	MusicLastfmEnabled         *bool    `json:"music_lastfm_enabled,omitempty"`
+	MusicLastfmAPIBase         *string  `json:"music_lastfm_api_base,omitempty"`
+	MusicLastfmAPIKey          *string  `json:"music_lastfm_api_key,omitempty"`
+	ClearMusicLastfmAPIKey     bool     `json:"clear_music_lastfm_api_key,omitempty"`
+	MusicCustomAPIBase         *string  `json:"music_custom_api_base,omitempty"`
 	AllowPublicMetadata        *bool    `json:"allow_public_metadata,omitempty"`
 	AllowFallbackMetadata      *bool    `json:"allow_fallback_metadata,omitempty"`
 	CustomRecognitionWords     *string  `json:"custom_recognition_words,omitempty"`

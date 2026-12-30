@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -98,7 +97,7 @@ var inspectableTables = []inspectTableSpec{
 		Name:        "meta_search_cache",
 		Label:       "刮削搜索缓存",
 		Group:       "cache",
-		Description: "关键词刮削候选检索结果缓存（24小时有效期）",
+		Description: "关键词刮削候选与外键反查缓存",
 		Columns:     []string{"cache_key", "provider", "kind", "query", "year", "lang", "fetched_at", "expires_at", "payload_json"},
 		SearchCols:  []string{"query", "cache_key", "payload_json"},
 		JSONCols:    []string{"payload_json"},
@@ -134,12 +133,103 @@ var inspectableTables = []inspectTableSpec{
 		Name:        "danmaku_comment_cache",
 		Label:       "弹幕正文缓存",
 		Group:       "cache",
-		Description: "单集完整弹幕列表缓存（按原站链接或剧集 ID 索引）",
+		Description: "单集完整弹幕列表索引与磁盘缓存（按原站链接或剧集 ID 索引）",
 		Columns:     []string{"cache_key", "episode_id", "source_url", "video_duration", "comment_count", "fetched_at", "expires_at", "payload_json"},
 		SearchCols:  []string{"episode_id", "source_url", "cache_key"},
 		JSONCols:    []string{"payload_json"},
 		TimeCols:    []string{"fetched_at", "expires_at"},
 		OrderBy:     "fetched_at DESC",
+		PKCols:      []string{"cache_key"},
+	},
+	{
+		Name:        "subtitle_search_cache",
+		Label:       "字幕搜索缓存",
+		Group:       "cache",
+		Description: "多源在线字幕候选检索结果缓存",
+		Columns:     []string{"cache_key", "fetched_at", "expires_at", "payload_json"},
+		SearchCols:  []string{"cache_key", "payload_json"},
+		JSONCols:    []string{"payload_json"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "search",
+		PKCols:      []string{"cache_key"},
+	},
+	{
+		Name:        "subtitle_file_cache",
+		Label:       "字幕正文缓存",
+		Group:       "cache",
+		Description: "在线字幕下载正文索引与磁盘 gzip 缓存",
+		Columns:     []string{"cache_key", "provider", "filename", "format", "language", "sha256", "fetched_at", "expires_at", "content_utf8"},
+		SearchCols:  []string{"provider", "filename", "language", "sha256", "cache_key"},
+		JSONCols:    []string{"content_utf8"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "files",
+		PKCols:      []string{"cache_key"},
+	},
+	{
+		Name:        "meta_music_artists_cache",
+		Label:       "音乐歌手缓存",
+		Group:       "cache",
+		Description: "iTunes / Deezer / MusicBrainz 歌手信息与头像缓存",
+		Columns:     []string{"provider", "external_id", "lang", "name", "fetched_at", "expires_at", "payload_json"},
+		SearchCols:  []string{"provider", "external_id", "name"},
+		JSONCols:    []string{"payload_json"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "music:artists",
+		PKCols:      []string{"provider", "external_id", "lang"},
+	},
+	{
+		Name:        "meta_music_albums_cache",
+		Label:       "音乐专辑缓存",
+		Group:       "cache",
+		Description: "音乐专辑详情、封面与曲目表缓存",
+		Columns:     []string{"provider", "external_id", "lang", "title", "artist_name", "release_date", "fetched_at", "expires_at", "payload_json"},
+		SearchCols:  []string{"provider", "external_id", "title", "artist_name"},
+		JSONCols:    []string{"payload_json"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "music:albums",
+		PKCols:      []string{"provider", "external_id", "lang"},
+	},
+	{
+		Name:        "meta_music_identify_cache",
+		Label:       "音乐专辑识别指纹缓存",
+		Group:       "cache",
+		Description: "专辑指纹自动匹配与负缓存结果",
+		Columns:     []string{"fingerprint_key", "matched", "canonical_key", "fetched_at", "expires_at", "payload_json"},
+		SearchCols:  []string{"fingerprint_key", "canonical_key"},
+		JSONCols:    []string{"payload_json"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "music:identify",
+		PKCols:      []string{"fingerprint_key"},
+	},
+	{
+		Name:        "meta_music_search_cache",
+		Label:       "音乐刮削搜索缓存",
+		Group:       "cache",
+		Description: "歌手、专辑与歌曲搜索候选缓存",
+		Columns:     []string{"cache_key", "provider", "kind", "query", "artist", "lang", "fetched_at", "expires_at", "payload_json"},
+		SearchCols:  []string{"query", "artist", "cache_key"},
+		JSONCols:    []string{"payload_json"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "music:search",
+		PKCols:      []string{"cache_key"},
+	},
+	{
+		Name:        "meta_music_lyrics_cache",
+		Label:       "音乐歌词缓存",
+		Group:       "cache",
+		Description: "LRCLIB 在线同步歌词与纯文本歌词缓存",
+		Columns:     []string{"cache_key", "provider", "synced", "fetched_at", "expires_at", "lrc_text"},
+		SearchCols:  []string{"cache_key", "provider", "lrc_text", "plain_text"},
+		JSONCols:    []string{"lrc_text"},
+		TimeCols:    []string{"fetched_at", "expires_at"},
+		OrderBy:     "fetched_at DESC",
+		ClearScope:  "music:lyrics",
 		PKCols:      []string{"cache_key"},
 	},
 }
@@ -175,6 +265,39 @@ func (s *Store) toInspectTableInfo(spec inspectTableSpec, count int64) InspectTa
 	}
 }
 
+func (s *Store) DiskCacheSummaries() DiskCacheStats {
+	return DiskCacheStats{
+		Image:    DirCacheSummary(filepath.Join(s.dataDir, ArtworkCacheDirName)),
+		Danmaku:  DirCacheSummary(filepath.Join(s.dataDir, DanmakuCacheDirName)),
+		Subtitle: DirCacheSummary(filepath.Join(s.dataDir, SubtitleCacheDirName)),
+	}
+}
+
+func (s *Store) diskBodyPathForTable(tableName, cacheKey string) string {
+	if strings.TrimSpace(cacheKey) == "" {
+		return ""
+	}
+	switch tableName {
+	case "danmaku_comment_cache":
+		return DanmakuCommentFilePath(s.dataDir, cacheKey)
+	case "subtitle_file_cache":
+		return SubtitleFilePath(s.dataDir, cacheKey)
+	default:
+		return ""
+	}
+}
+
+func diskBodyColumnForTable(tableName string) string {
+	switch tableName {
+	case "danmaku_comment_cache":
+		return "payload_json"
+	case "subtitle_file_cache":
+		return "content_utf8"
+	default:
+		return ""
+	}
+}
+
 func (s *Store) ListInspectableTables() ([]InspectTableInfo, ImageCacheSummary, error) {
 	out := make([]InspectTableInfo, 0, len(inspectableTables))
 	for _, spec := range inspectableTables {
@@ -183,18 +306,7 @@ func (s *Store) ListInspectableTables() ([]InspectTableInfo, ImageCacheSummary, 
 		out = append(out, s.toInspectTableInfo(spec, cnt))
 	}
 
-	var imgSum ImageCacheSummary
-	cacheDir := filepath.Join(s.dataDir, "artwork_cache")
-	_ = filepath.WalkDir(cacheDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		imgSum.Files++
-		if info, sErr := d.Info(); sErr == nil {
-			imgSum.Bytes += info.Size()
-		}
-		return nil
-	})
+	imgSum := DirCacheSummary(filepath.Join(s.dataDir, ArtworkCacheDirName))
 	return out, imgSum, nil
 }
 
@@ -274,6 +386,20 @@ func (s *Store) QueryInspectableTable(ctx context.Context, tableName, q string, 
 				rowMap[col] = vals[i]
 			}
 		}
+		if bodyCol := diskBodyColumnForTable(spec.Name); bodyCol != "" {
+			if ck, ok := rowMap["cache_key"].(string); ok && ck != "" {
+				diskPath := s.diskBodyPathForTable(spec.Name, ck)
+				if summary {
+					if hasBody, _ := rowMap[bodyCol].(bool); !hasBody && CacheFileExists(diskPath) {
+						rowMap[bodyCol] = true
+					}
+				} else if bodyStr, _ := rowMap[bodyCol].(string); bodyStr == "" {
+					if raw, found, rErr := ReadGzipCacheFile(diskPath, 32*1024*1024); rErr == nil && found {
+						rowMap[bodyCol] = string(raw)
+					}
+				}
+			}
+		}
 		resultRows = append(resultRows, rowMap)
 	}
 	if err := rows.Err(); err != nil {
@@ -303,7 +429,17 @@ func (s *Store) InspectJSONValue(ctx context.Context, tableName, column string, 
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return value, err
+	if err != nil {
+		return nil, err
+	}
+	if (value == nil || *value == "") && column == diskBodyColumnForTable(spec.Name) {
+		diskPath := s.diskBodyPathForTable(spec.Name, pk["cache_key"])
+		if raw, found, rErr := ReadGzipCacheFile(diskPath, 32*1024*1024); rErr == nil && found {
+			str := string(raw)
+			return &str, nil
+		}
+	}
+	return value, nil
 }
 
 func (s *Store) DeleteMetaCacheRow(tableName string, pk map[string]string) (int64, error) {
@@ -320,6 +456,9 @@ func (s *Store) DeleteMetaCacheRow(tableName string, pk map[string]string) (int6
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 && diskBodyColumnForTable(spec.Name) != "" {
+		RemoveCacheFile(s.diskBodyPathForTable(spec.Name, pk["cache_key"]))
+	}
 	return n, nil
 }
 

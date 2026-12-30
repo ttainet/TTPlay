@@ -11,10 +11,19 @@ import '../screens/storage/scraper_settings_screen.dart';
 import '../ttplay/ttplay_session_binder.dart';
 import 'app_icon.dart';
 
+enum LibraryStatusDomain { all, videoOnly, musicOnly }
+
 /// Compact top-bar indicator displaying local or cloud library scan/scrape
 /// progress, cloud projection sync activity, or the latest failure.
 class LibraryStatusIndicator extends StatelessWidget {
-  const LibraryStatusIndicator({super.key});
+  const LibraryStatusIndicator({
+    super.key,
+    this.domain = LibraryStatusDomain.all,
+    this.allowMusicCancel = false,
+  });
+
+  final LibraryStatusDomain domain;
+  final bool allowMusicCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -32,7 +41,7 @@ class LibraryStatusIndicator extends StatelessWidget {
       binder = null;
     }
 
-    final status = _resolveStatus(scans, binder);
+    final status = _resolveStatus(scans, binder, domain);
     if (status == null) return const SizedBox.shrink();
 
     final theme = Theme.of(context);
@@ -73,6 +82,20 @@ class LibraryStatusIndicator extends StatelessWidget {
                     },
                   ),
           ),
+          if (allowMusicCancel && status.cancellable && scans != null) ...[
+            const SizedBox(width: 4),
+            Tooltip(
+              message: '取消音乐扫描',
+              child: InkWell(
+                borderRadius: BorderRadius.circular(999),
+                onTap: scans.cancelMusicScan,
+                child: Padding(
+                  padding: const EdgeInsets.all(2),
+                  child: AppIcon(Symbols.close_rounded, size: 14, color: color),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -96,7 +119,53 @@ class LibraryStatusIndicator extends StatelessWidget {
     return Tooltip(message: status.tooltip, child: content);
   }
 
-  static _LibraryStatus? _resolveStatus(LibraryScanService? scans, TtplaySessionBinder? binder) {
+  static _LibraryStatus? _resolveMusicStatus(LibraryScanService? scans) {
+    if (scans == null) return null;
+    if (scans.isScanningMusic) {
+      final p = scans.musicScanProgress;
+      final inlineText = p == null ? '音乐扫描中…' : '已发现 ${p.filesSeen} 个文件';
+      final tooltip = p == null
+          ? '正在全盘扫描音乐目录'
+          : '正在扫描：${p.currentPath}\n已遍历 ${p.directoriesDone} 个目录 · 新增 ${p.tracksAdded} · 跳过 ${p.tracksSkipped}';
+      return _LibraryStatus(inlineText: inlineText, tooltip: tooltip, cancellable: true);
+    }
+    if (scans.isScrapingMusic) {
+      final sp = scans.musicScrapeProgress;
+      final inlineText = sp.total > 0 ? '音乐刮削 ${sp.done}/${sp.total}' : '音乐刮削中…';
+      return _LibraryStatus(
+        inlineText: inlineText,
+        tooltip: '正在匹配音乐专辑、歌手与封面信息',
+        scrapeCount: sp.total > 0 ? '${sp.done} / ${sp.total}' : null,
+        cancellable: true,
+      );
+    }
+    if (scans.musicScanError case final err?) {
+      final label = scans.lastMusicErrorIsScrape ? '音乐刮削失败' : '音乐扫描失败';
+      return _LibraryStatus(
+        inlineText: label,
+        tooltip: '$label\n$err',
+        failed: true,
+      );
+    }
+    return null;
+  }
+
+  static _LibraryStatus? _resolveStatus(
+    LibraryScanService? scans,
+    TtplaySessionBinder? binder,
+    LibraryStatusDomain domain,
+  ) {
+    if (domain == LibraryStatusDomain.musicOnly) {
+      return _resolveMusicStatus(scans);
+    }
+    final videoOrCloud = _resolveVideoAndCloudStatus(scans, binder);
+    if (videoOrCloud != null || domain == LibraryStatusDomain.videoOnly) {
+      return videoOrCloud;
+    }
+    return _resolveMusicStatus(scans);
+  }
+
+  static _LibraryStatus? _resolveVideoAndCloudStatus(LibraryScanService? scans, TtplaySessionBinder? binder) {
     final job = scans?.update;
     final files = job?.filesSeen ?? scans?.standaloneScanFiles;
     final scanError = scans?.updateError;
@@ -274,6 +343,7 @@ class _LibraryStatus {
     this.scrapeCount,
     this.failed = false,
     this.isNoTmdbKey = false,
+    this.cancellable = false,
   });
 
   final String inlineText;
@@ -281,4 +351,5 @@ class _LibraryStatus {
   final String? scrapeCount;
   final bool failed;
   final bool isNoTmdbKey;
+  final bool cancellable;
 }

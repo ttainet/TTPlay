@@ -17,9 +17,12 @@ import type {
   InspectTableInfo,
   InviteCode,
   MetadataProvider,
+  MusicCacheStats,
+  MusicProvider,
   PlatformOverview,
   ServerLogEntry,
   ServerSettings,
+  SubtitleCacheStats,
   SubtitleProvider,
 } from '../types';
 
@@ -205,7 +208,7 @@ export const api = {
     }),
 
   testProvider: (payload: {
-    provider: MetadataProvider | SubtitleProvider | DanmakuProvider;
+    provider: MetadataProvider | SubtitleProvider | DanmakuProvider | MusicProvider;
     api_key?: string;
     pin?: string;
     token?: string;
@@ -232,8 +235,29 @@ export const api = {
       body: JSON.stringify({ scope }),
     }),
 
+  subtitleStats: () => request<{ stats: SubtitleCacheStats }>('/api/admin/subtitles/stats'),
+
+  clearSubtitleCache: (scope: 'all' | 'search' | 'files' = 'all') =>
+    request<{ deleted: number; stats: SubtitleCacheStats }>('/api/admin/subtitles/clear-cache', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+
+  musicStats: () => request<{ stats: MusicCacheStats }>('/api/admin/music/stats'),
+
+  clearMusicCache: (scope: 'all' | 'artists' | 'albums' | 'identify' | 'search' | 'lyrics' = 'all') =>
+    request<{ deleted: number; stats: MusicCacheStats }>('/api/admin/music/clear-cache', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+
   listMetadataTables: (signal?: AbortSignal) =>
-    request<{ tables: InspectTableInfo[]; image_cache: ImageCacheSummary }>('/api/admin/metadata/tables', { signal }),
+    request<{
+      tables: InspectTableInfo[];
+      image_cache: ImageCacheSummary;
+      danmaku_cache?: ImageCacheSummary;
+      subtitle_cache?: ImageCacheSummary;
+    }>('/api/admin/metadata/tables', { signal }),
 
   queryMetadataTable: (table: string, q = '', limit = 50, offset = 0, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ view: 'summary', limit: String(limit), offset: String(offset) });

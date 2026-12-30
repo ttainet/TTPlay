@@ -57,6 +57,7 @@ import '../libraries/content_state_builder.dart';
 import '../libraries/tabs/library_browse_tab.dart';
 import '../main_screen.dart';
 import '../media_detail_screen.dart';
+import '../music/music_screen.dart';
 import '../settings/settings_utils.dart';
 import '../storage/lan_devices_screen.dart';
 import '../storage/mount_edit_screen.dart';
@@ -93,6 +94,7 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
   String? _selectedLibraryGlobalKey;
   bool _browseFiltersActive = false;
   bool _isManualRefreshing = false;
+  bool _showingMusic = false;
 
   final GlobalKey _browseTabKey = GlobalKey();
   final GlobalKey _remoteMenuButtonKey = GlobalKey();
@@ -549,6 +551,21 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
       visiblePrimaryLibraries: visiblePrimaryLibraries,
     );
 
+    final showMusicTab = SettingsService.instanceOrNull?.read(SettingsService.showMusicTab) ?? true;
+    if (showMusicTab && _showingMusic) {
+      return Scaffold(
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              _buildTopBar(context, showStatus: false, showDownloads: true, selectedLibrary: null),
+              const Expanded(child: MusicScreen(embedded: true)),
+            ],
+          ),
+        ),
+      );
+    }
+
     if (noMounts) {
       return Scaffold(
         body: SafeArea(
@@ -601,11 +618,47 @@ class _PhoneLibraryScreenState extends State<PhoneLibraryScreen>
         selectedLibrary != null &&
         (LocalLibraryClient.isPendingLibrary(selectedLibrary) || TtplayServerClient.isPendingLibrary(selectedLibrary));
 
+    final showMusicToggle = SettingsService.instanceOrNull?.read(SettingsService.showMusicTab) ?? true;
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
       child: Row(
         children: [
           Text('TTPlay', style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+          if (showMusicToggle) ...[
+            const SizedBox(width: 10),
+            Container(
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                color: tokens(context).surfaceElevated,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: tokens(context).outline),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (final entry in [(label: '影视', music: false), (label: '音乐', music: true)])
+                    GestureDetector(
+                      onTap: () => setState(() => _showingMusic = entry.music),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: _showingMusic == entry.music ? theme.colorScheme.primary : Colors.transparent,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          entry.label,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: _showingMusic == entry.music ? theme.colorScheme.onPrimary : tokens(context).textMuted,
+                            fontWeight: _showingMusic == entry.music ? FontWeight.w600 : FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
           const SizedBox(width: 8),
           Expanded(
             child: showStatus

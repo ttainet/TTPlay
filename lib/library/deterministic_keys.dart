@@ -238,7 +238,7 @@ abstract final class DeterministicKeys {
     caseSensitive: false,
   );
   static final RegExp _publicArtworkWorkKeyPattern = RegExp(
-    r'^(tmdb|douban|bangumi|anilist|imdb|tvdb):(movie|show):[^:]+(?::s\d+(?::e\d+)?)?$',
+    r'^((tmdb|douban|bangumi|anilist|imdb|tvdb):(movie|show):[^:]+(?::s\d+(?::e\d+)?)?|(itunes|deezer|mb):(artist|album):[^:]+)$',
     caseSensitive: false,
   );
 

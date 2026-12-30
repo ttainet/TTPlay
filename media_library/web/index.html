@@ -3,25 +3,65 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <link rel="canonical" href="https://play.ttai.net/" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preload" as="image" href="/landing/v3-desktop-home.webp" type="image/webp" />
     <meta name="theme-color" content="#050608" />
+    <meta
+      name="keywords"
+      content="TTPlay,媒体库,影音播放器,Plex,Jellyfin,Emby,夸克网盘,115网盘,阿里云盘,NAS,WebDAV,4K HDR,Dolby Vision,IPTV"
+    />
     <meta
       name="description"
       content="TTPlay — 全平台智能媒体库与原生影音播放器。一站聚合 Plex、Jellyfin、Emby、九大云盘与 NAS 局域网片源，搭载 Rust 并发流引擎与 4K HDR 杜比视界直放内核，支持 Windows、macOS、Linux、iOS、iPadOS、Android 与 TV 端。"
     />
+    <meta property="og:site_name" content="TTPlay" />
+    <meta property="og:locale" content="zh_CN" />
     <meta property="og:title" content="TTPlay — 全平台智能媒体库与原生影音播放器" />
     <meta
       property="og:description"
       content="一站聚合媒体服务器、九大云盘与 NAS 私有存储，提供影院级智能海报墙、4K HDR 杜比视界直放、IPTV 直播、无损音乐与自托管云同步体验。"
     />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://play.ttai.net" />
+    <meta property="og:url" content="https://play.ttai.net/" />
     <meta property="og:image" content="https://play.ttai.net/landing/v3-desktop-home.webp" />
+    <meta property="og:image:width" content="1920" />
+    <meta property="og:image:height" content="1140" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="TTPlay — 全平台智能媒体库与原生影音播放器" />
+    <meta
+      name="twitter:description"
+      content="一站聚合 Plex、Jellyfin、Emby、九大云盘与 NAS 局域网存储，跨桌面、平板、手机与 TV 端呈现 4K HDR 原生影院体验。"
+    />
+    <meta name="twitter:image" content="https://play.ttai.net/landing/v3-desktop-home.webp" />
     <title>TTPlay — 全平台智能媒体库与原生影音播放器</title>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "TTPlay",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Windows, macOS, Linux, Android, iOS, iPadOS, tvOS",
+        "url": "https://play.ttai.net/",
+        "downloadUrl": "https://github.com/ttainet/TTPlay/releases/latest",
+        "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+        "description": "Cross-platform smart media library and native universal player for Plex, Jellyfin, Emby, cloud drives, WebDAV, and SMB/NAS.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "publisher": {
+          "@type": "Organization",
+          "name": "木易云智",
+          "url": "https://www.ttai.net"
+        }
+      }
+    </script>
   </head>
   <body style="background:#050608;color:#f4f6f9;">
     <div id="root"></div>

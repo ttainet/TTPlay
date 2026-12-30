@@ -15,6 +15,8 @@ import '../utils/quark_scan_log.dart';
 import 'library_repository.dart';
 import 'library_scanner.dart';
 import 'member_scan_state_store.dart';
+import 'music_cover_cache.dart';
+import 'music_scanner.dart';
 
 class LibraryScrapeOutcome {
   const LibraryScrapeOutcome({this.note, this.hasChanges = false});
@@ -103,6 +105,9 @@ class LibraryScanService extends ChangeNotifier {
     required LibraryScanner scanner,
     required MountManager mounts,
     this.scrape,
+    this.musicScanner,
+    this.scrapeMusic,
+    this.musicCoverCacheProvider,
     this.onLibraryChanged,
     this.onCatalogChanged,
     this.onScopedCatalogChanged,
@@ -112,6 +117,13 @@ class LibraryScanService extends ChangeNotifier {
        _mountManager = mounts;
 
   final LibraryScrapeFunction? scrape;
+  final MusicScanner? musicScanner;
+  final Future<int> Function({
+    bool retryUnmatched,
+    ScanCancelToken? cancel,
+    void Function(int done, int total)? onProgress,
+  })? scrapeMusic;
+  final Future<MusicCoverCache> Function()? musicCoverCacheProvider;
   final bool Function()? isLocalLibraryWritable;
   final Duration Function()? backgroundIntervalProvider;
 
@@ -174,6 +186,24 @@ class LibraryScanService extends ChangeNotifier {
   final LibraryScanner _libraryScanner;
   final MountManager _mountManager;
 
+  bool _scanningMusic = false;
+  bool _scrapingMusic = false;
+  final Set<String> _scanningMusicMountIds = {};
+  MusicScanProgress? _musicScanProgress;
+  ({int done, int total}) _musicScrapeProgress = (done: 0, total: 0);
+  String? _musicScanError;
+  bool _lastMusicErrorIsScrape = false;
+  ScanCancelToken? _musicCancel;
+
+  bool get isScanningMusic => _scanningMusic;
+  bool get isScrapingMusic => _scrapingMusic;
+  bool get isBusyMusic => _scanningMusic || _scrapingMusic;
+  Set<String> get scanningMusicMountIds => Set.unmodifiable(_scanningMusicMountIds);
+  MusicScanProgress? get musicScanProgress => _musicScanProgress;
+  ({int done, int total}) get musicScrapeProgress => _musicScrapeProgress;
+  String? get musicScanError => _musicScanError;
+  bool get lastMusicErrorIsScrape => _lastMusicErrorIsScrape;
+
   final Map<String, MountScanStatus> _status = {};
   final Map<String, ScanCancelToken> _running = {};
   final Map<String, Completer<void>> _scanCompleters = {};
@@ -206,7 +236,9 @@ class LibraryScanService extends ChangeNotifier {
   bool canScan(String mountId) => _update == null && !_running.containsKey(mountId);
 
   static bool supportsIncremental(StorageMount mount) =>
-      mount.kind == StorageKind.quark && QuarkMode.parse(mount.configString(MountKeys.quarkMode)).supportsIncremental;
+      mount.hasVideoScope &&
+      mount.kind == StorageKind.quark &&
+      QuarkMode.parse(mount.configString(MountKeys.quarkMode)).supportsIncremental;
 
   Future<bool> hasIncrementalBaseline(StorageMount mount) => _libraryScanner.hasQuarkBaseline(mount);
 
@@ -391,7 +423,20 @@ class LibraryScanService extends ChangeNotifier {
       _libraryChanged();
       return true;
     }
-    return _updateMounts(mounts, LibraryUpdateMode.full, refreshWhenFinished: true);
+    final videoMounts = mounts.where((m) => m.hasVideoScope).toList(growable: false);
+    final hasMusic = mounts.any((m) => m.hasMusicScope);
+    if (videoMounts.isEmpty) {
+      if (hasMusic && musicScanner != null) {
+        return scanMusicMounts();
+      }
+      _libraryChanged();
+      return true;
+    }
+    final ok = await _updateMounts(videoMounts, LibraryUpdateMode.full, refreshWhenFinished: true);
+    if (ok && hasMusic && musicScanner != null && !_disposed) {
+      unawaited(scanMusicMounts());
+    }
+    return ok;
   }
 
   Future<bool> _updateMounts(
@@ -626,7 +671,284 @@ class LibraryScanService extends ChangeNotifier {
         _emitCatalogChanged({mount.id});
       }
     }
+    if (mount.hasMusicScope && musicScanner != null && !_disposed) {
+      unawaited(scanMusicMounts(mountId: mount.id));
+    }
     return result;
+  }
+
+  /// Scans music-scoped directories across mounted sources (full traversal,
+  /// never incremental) and scrapes album/artist metadata afterward.
+  /// When [directoryPath] is provided with [mountId], scans only that subtree.
+  Future<bool> scanMusicMounts({
+    String? mountId,
+    String? directoryPath,
+    StorageEntry? directoryEntry,
+    bool scrapeAfter = true,
+  }) async {
+    final scanner = musicScanner;
+    if (_disposed || !_canWriteLocalLibrary || scanner == null) return false;
+    if (_scanningMusic || _scrapingMusic) return false;
+
+    final allMounts = await _mountManager.registry.list();
+    final targets = allMounts
+        .where(
+          (m) =>
+              m.canScanOnDevice &&
+              !CloudMountMirror.isCloudMountId(m.id) &&
+              m.hasMusicScope &&
+              (mountId == null || m.id == mountId),
+        )
+        .toList(growable: false);
+    if (targets.isEmpty) {
+      _libraryChanged();
+      return true;
+    }
+
+    final cancel = _musicCancel = ScanCancelToken();
+    _scanningMusic = true;
+    _scanningMusicMountIds
+      ..clear()
+      ..addAll(targets.map((m) => m.id));
+    _musicScanError = null;
+    _lastMusicErrorIsScrape = false;
+    _musicScanProgress = null;
+    _musicScrapeProgress = (done: 0, total: 0);
+    if (!_disposed) notifyListeners();
+
+    final touched = <String>{};
+    MusicCoverCache? coverCache;
+    try {
+      coverCache = await musicCoverCacheProvider?.call();
+    } catch (_) {
+      coverCache = null;
+    }
+
+    try {
+      for (final mount in targets) {
+        if (_disposed || cancel.isCancelled) break;
+        if (!_mountManager.isMountOnline(mount.id)) {
+          final probed = await _mountManager.probeMount(mount);
+          await _mountManager.applyProbeStatus(mount.id, probed, kind: mount.kind);
+          if (probed == MountOnlineStatus.offline) {
+            continue;
+          }
+        }
+        try {
+          final driver = _mountManager.driverFor(mount);
+          await scanner.scan(
+            mount,
+            driver,
+            directoryPath: directoryPath,
+            directoryEntry: directoryEntry,
+            coverCache: coverCache,
+            cancel: cancel,
+            onProgress: (p) {
+              _musicScanProgress = p;
+              if (!_disposed) notifyListeners();
+            },
+          );
+          touched.add(mount.id);
+        } catch (e) {
+          _musicScanError = e is StorageException ? e.message : '$e';
+          _lastMusicErrorIsScrape = false;
+          appLogger.w('Music scan failed for mount ${mount.id}: $_musicScanError');
+        } finally {
+          _scanningMusicMountIds.remove(mount.id);
+          if (!_disposed) notifyListeners();
+        }
+      }
+      _scanningMusic = false;
+      _scanningMusicMountIds.clear();
+      _musicScanProgress = null;
+      if (!_disposed) {
+        _libraryChanged();
+        notifyListeners();
+      }
+
+      if (scrapeAfter && scrapeMusic != null && !cancel.isCancelled && !_disposed) {
+        await _executeMusicScrape(cancel: cancel);
+      }
+      return true;
+    } finally {
+      _scanningMusic = false;
+      _scrapingMusic = false;
+      _scanningMusicMountIds.clear();
+      _musicScanProgress = null;
+      _musicScrapeProgress = (done: 0, total: 0);
+      if (_musicCancel == cancel) _musicCancel = null;
+      if (!_disposed) {
+        _libraryChanged();
+        if (touched.isNotEmpty) _emitCatalogChanged(touched);
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Scrapes pending music albums and artists without traversing mounts.
+  /// When [retryUnmatched] is true, previously unmatched (and non-ignored)
+  /// albums and artists are retried as well.
+  Future<bool> scrapeMusicLibrary({bool retryUnmatched = false}) async {
+    if (_disposed || !_canWriteLocalLibrary || scrapeMusic == null) return false;
+    if (_scanningMusic || _scrapingMusic) return false;
+
+    final pendingAlbums = await repository.countMusicAlbumsPendingScrape(retryUnmatched: retryUnmatched);
+    final pendingArtists = await repository.countMusicArtistsPendingScrape(retryUnmatched: retryUnmatched);
+    if (_disposed || _scanningMusic || _scrapingMusic || (pendingAlbums == 0 && pendingArtists == 0)) {
+      return false;
+    }
+
+    final cancel = _musicCancel = ScanCancelToken();
+    _musicScanError = null;
+    _lastMusicErrorIsScrape = false;
+    var updated = 0;
+    try {
+      updated = await _executeMusicScrape(
+        cancel: cancel,
+        retryUnmatched: retryUnmatched,
+        initialTotal: pendingAlbums + pendingArtists,
+      );
+      return true;
+    } finally {
+      _scrapingMusic = false;
+      _musicScrapeProgress = (done: 0, total: 0);
+      if (_musicCancel == cancel) _musicCancel = null;
+      if (!_disposed) {
+        _libraryChanged();
+        if (updated > 0) _emitCatalogChanged(null);
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<int> _executeMusicScrape({
+    required ScanCancelToken cancel,
+    bool retryUnmatched = false,
+    int initialTotal = 0,
+  }) async {
+    _scrapingMusic = true;
+    _musicScrapeProgress = (done: 0, total: initialTotal);
+    if (!_disposed) notifyListeners();
+    try {
+      return await scrapeMusic!(
+        retryUnmatched: retryUnmatched,
+        cancel: cancel,
+        onProgress: (done, total) {
+          _musicScrapeProgress = (done: done, total: total);
+          if (!_disposed) notifyListeners();
+          final last = _lastLiveRefresh;
+          final now = clock.now();
+          if (done > 0 && (last == null || now.difference(last) >= _liveRefreshInterval)) {
+            _libraryChanged();
+          }
+        },
+      );
+    } catch (e) {
+      if (_musicScanError == null) {
+        _musicScanError = '$e';
+        _lastMusicErrorIsScrape = true;
+      }
+      appLogger.w('Music scrape failed: $e');
+      return 0;
+    }
+  }
+
+  void cancelMusicScan() {
+    _musicCancel?.cancel();
+  }
+
+  /// Scans a specific video directory subtree under [mount] without touching
+  /// full-scan queues or Quark checkpoints.
+  Future<bool> scanVideoDirectory(
+    StorageMount mount,
+    String directoryPath, {
+    StorageEntry? directoryEntry,
+  }) async {
+    if (_disposed || !_canWriteLocalLibrary || !mount.canScanOnDevice || !mount.hasVideoScope) {
+      return false;
+    }
+    if (!canScan(mount.id)) return false;
+    final normDir = StoragePath.normalize(directoryPath);
+    if (!mount.canTraverseVideoDirectory(normDir)) return false;
+
+    if (!_mountManager.isMountOnline(mount.id)) {
+      final probed = await _mountManager.probeMount(mount);
+      await _mountManager.applyProbeStatus(mount.id, probed, kind: mount.kind);
+      if (probed == MountOnlineStatus.offline) {
+        _publish(mount.id, const MountScanStatus(error: 'Storage source is offline'));
+        return false;
+      }
+    }
+
+    final token = _running[mount.id] = ScanCancelToken();
+    _publish(
+      mount.id,
+      MountScanStatus(progress: ScanProgress(directoriesDone: 0, filesSeen: 0, currentPath: normDir)),
+    );
+
+    try {
+      final driver = _mountManager.driverFor(mount);
+      final result = await _libraryScanner.scanSubtree(
+        mount,
+        driver,
+        normDir,
+        directoryEntry: directoryEntry,
+        cancel: token,
+        onProgress: (p) => _publish(mount.id, MountScanStatus(progress: p)),
+      );
+      _publish(mount.id, MountScanStatus(lastResult: result));
+      if (!result.cancelled && !_disposed) {
+        _libraryChanged();
+        if (scrape != null) {
+          unawaited(
+            scrapeLibrary().whenComplete(() {
+              if (!_disposed) _emitCatalogChanged({mount.id}, directoryPrefixes: {normDir});
+            }),
+          );
+        } else {
+          _emitCatalogChanged({mount.id}, directoryPrefixes: {normDir});
+        }
+      }
+      return true;
+    } on Object catch (e) {
+      _publish(mount.id, MountScanStatus(error: e is StorageException ? e.message : '$e'));
+      return false;
+    } finally {
+      _running.remove(mount.id);
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Scans a specific directory subtree [directoryPath] under [mount], routing
+  /// to the music or video scanner based on [isMusic] or configured path scope.
+  Future<({bool started, bool isMusic})> scanDirectory(
+    StorageMount mount,
+    String directoryPath, {
+    StorageEntry? directoryEntry,
+    bool? isMusic,
+  }) async {
+    final normDir = StoragePath.normalize(directoryPath);
+    final probeFile = StoragePath.join(normDir, '__probe__');
+    final inMusic =
+        mount.hasMusicScope &&
+        (mount.kind == StorageKind.local || mount.isMusicFileAllowed(probeFile));
+    final inVideo =
+        mount.hasVideoScope &&
+        (mount.kind == StorageKind.local || mount.isVideoFileAllowed(probeFile));
+
+    final targetMusic = isMusic ?? (inMusic && !inVideo ? true : (inVideo ? false : inMusic));
+    if (targetMusic) {
+      if (!inMusic) return (started: false, isMusic: true);
+      final ok = await scanMusicMounts(
+        mountId: mount.id,
+        directoryPath: normDir,
+        directoryEntry: directoryEntry,
+      );
+      return (started: ok, isMusic: true);
+    }
+    if (!inVideo) return (started: false, isMusic: false);
+    final ok = await scanVideoDirectory(mount, normDir, directoryEntry: directoryEntry);
+    return (started: ok, isMusic: false);
   }
 
   Future<bool> _finalizeQuarkSharedState(StorageMount mount, ScanResult result, {required bool isFull}) async {
@@ -1089,6 +1411,7 @@ class LibraryScanService extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _musicCancel?.cancel();
     _update?.cancel.cancel();
     for (final token in _running.values) {
       token.cancel();

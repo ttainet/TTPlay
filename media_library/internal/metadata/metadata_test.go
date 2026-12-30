@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ttplay/media_library/internal/db"
 	"ttplay/media_library/internal/vault"
@@ -329,5 +330,124 @@ func TestFetchRemoteImageTransientRetryAndNoRetryOn404(t *testing.T) {
 	}
 	if missingHits.Load() != 1 {
 		t.Fatalf("404 must not retry, got %d hits", missingHits.Load())
+	}
+}
+
+func TestMetadataPermanentCacheAndTmdbStaleFallback(t *testing.T) {
+	svc, store := openTestMetadataService(t)
+	var failTmdb atomic.Bool
+	var workHits atomic.Int32
+	var seasonHits atomic.Int32
+	var personHits atomic.Int32
+	var findHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failTmdb.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		switch r.URL.Path {
+		case "/3/movie/100":
+			workHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":100,"title":"老电影","release_date":"2020-01-01","status":"Released","credits":{"cast":[{"id":555,"name":"Actor A","profile_path":"/a.jpg"}]}}`))
+		case "/3/tv/200":
+			workHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":200,"name":"连载剧","first_air_date":"2026-12-01","status":"Returning Series"}`))
+		case "/3/tv/200/season/1":
+			seasonHits.Add(1)
+			_, _ = w.Write([]byte(`{"season_number":1,"name":"第1季","episodes":[{"episode_number":1,"name":"E1","air_date":"2026-12-01"}]}`))
+		case "/3/person/555":
+			personHits.Add(1)
+			_, _ = w.Write([]byte(`{"id":555,"name":"Actor A","biography":"bio"}`))
+		case "/3/find/tt1234567":
+			findHits.Add(1)
+			_, _ = w.Write([]byte(`{"movie_results":[{"id":100,"title":"老电影"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	key := "k"
+	base := srv.URL + "/3"
+	if _, err := store.UpdateServerSettings(db.ServerSettingsUpdate{TmdbAPIKey: &key, TmdbAPIBase: &base}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := int64(1_800_000_000_000)
+	svc.SetNowFunc(func() int64 { return now })
+
+	ctx := context.Background()
+	if _, err := svc.GetWork(ctx, "tmdb", "movie", "100", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetPerson(ctx, "tmdb", "555", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if c, _, err := svc.FindByExternalID(ctx, "imdb_id", "tt1234567", "movie", "zh-CN", false); err != nil || c == nil {
+		t.Fatalf("FindByExternalID failed: %v", err)
+	}
+	if _, err := svc.GetWork(ctx, "tmdb", "show", "200", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetSeason(ctx, "tmdb", "200", 1, "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Completed movie, person, and non-empty find must have expires_at = 0 (permanent).
+	var movieExp, personExp, findExp, showExp int64
+	_ = store.ReadDB().QueryRow(`SELECT expires_at FROM meta_works_cache WHERE provider='tmdb' AND kind='movie' AND external_id='100'`).Scan(&movieExp)
+	_ = store.ReadDB().QueryRow(`SELECT expires_at FROM meta_people_cache WHERE provider='tmdb' AND person_id='555'`).Scan(&personExp)
+	_ = store.ReadDB().QueryRow(`SELECT expires_at FROM meta_search_cache WHERE provider='tmdb_find' AND query='tt1234567'`).Scan(&findExp)
+	_ = store.ReadDB().QueryRow(`SELECT expires_at FROM meta_works_cache WHERE provider='tmdb' AND kind='show' AND external_id='200'`).Scan(&showExp)
+	if movieExp != 0 || personExp != 0 || findExp != 0 {
+		t.Fatalf("expected permanent expires_at=0 for movie=%d person=%d find=%d", movieExp, personExp, findExp)
+	}
+	if showExp <= now {
+		t.Fatalf("expected ongoing show to have future soft expires_at, got %d", showExp)
+	}
+
+	// Advance clock by 200 days: completed movie / person / find still hit cache without upstream calls!
+	now += int64(200) * 24 * int64(time.Hour/time.Millisecond)
+	if _, err := svc.GetWork(ctx, "tmdb", "movie", "100", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.GetPerson(ctx, "tmdb", "555", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.FindByExternalID(ctx, "imdb_id", "tt1234567", "movie", "zh-CN", false); err != nil {
+		t.Fatal(err)
+	}
+	if workHits.Load() != 2 || personHits.Load() != 1 || findHits.Load() != 1 {
+		t.Fatalf("unexpected upstream hits after 200 days: work=%d person=%d find=%d", workHits.Load(), personHits.Load(), findHits.Load())
+	}
+
+	// Ongoing show & season are soft-expired; when TMDB fails on normal request, both fall back to stale DB rows.
+	failTmdb.Store(true)
+	wFallback, err := svc.GetWork(ctx, "tmdb", "show", "200", "zh-CN", false)
+	if err != nil || wFallback.Title != "连载剧" {
+		t.Fatalf("expected TMDB stale fallback for work, got %+v err=%v", wFallback, err)
+	}
+	sFallback, err := svc.GetSeason(ctx, "tmdb", "200", 1, "zh-CN", false)
+	if err != nil || len(sFallback.Episodes) != 1 {
+		t.Fatalf("expected TMDB stale fallback for season, got %+v err=%v", sFallback, err)
+	}
+
+	// Manual refresh=true fails with error while keeping old DB cache intact.
+	if _, err := svc.GetWork(ctx, "tmdb", "movie", "100", "zh-CN", true); !errors.Is(err, ErrTmdbUpstream) {
+		t.Fatalf("expected ErrTmdbUpstream on refresh=true, got %v", err)
+	}
+	if wAfter, err := svc.GetWork(ctx, "tmdb", "movie", "100", "zh-CN", false); err != nil || wAfter.Title != "老电影" {
+		t.Fatalf("expected preserved movie cache after failed refresh, got %+v err=%v", wAfter, err)
+	}
+
+	if maxAgeForTTL(0) != 7*24*60*60 {
+		t.Fatalf("expected maxAgeForTTL(0) == 7 days, got %d", maxAgeForTTL(0))
+	}
+	if err := svc.CleanupExpiredCache(); err != nil {
+		t.Fatalf("CleanupExpiredCache failed: %v", err)
+	}
+	if st := svc.CacheStats(); st.Works != 2 || st.Seasons != 1 || st.People != 1 || st.Searches != 1 {
+		t.Fatalf("expected works/seasons/people/permanent-find preserved after cleanup, got %+v", st)
 	}
 }

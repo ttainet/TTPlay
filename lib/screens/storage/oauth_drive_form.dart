@@ -15,7 +15,9 @@ import '../../storage/drivers/oauth_drive_grant.dart';
 import '../../storage/mount_manager.dart';
 import '../../storage/oauth_drive_provider.dart';
 import '../../storage/storage_mount.dart';
+import '../../storage/storage_path.dart';
 import '../../ttplay/ttplay_session_binder.dart';
+import '../../utils/snackbar_helper.dart';
 import '../../widgets/app_icon.dart';
 import '../auth/device_login_screen.dart';
 import 'mount_form_widgets.dart';
@@ -65,6 +67,7 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
   String? _driveServer;
   late String _root, _folder;
   late List<String> _includes;
+  late List<String> _musicIncludes;
   final _name = TextEditingController();
   bool _busy = false;
   String? _error;
@@ -82,6 +85,7 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
     _root = m?.configString(MountKeys.driveRoot) ?? 'root';
     _folder = m?.configString(MountKeys.driveFolder) ?? '/';
     _includes = List<String>.from(m?.folderSelection['includes'] as List? ?? []);
+    _musicIncludes = List<String>.from(m?.folderSelection['musicIncludes'] as List? ?? []);
     _name.text = m?.displayName ?? '';
   }
 
@@ -149,6 +153,7 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
     _root = 'root';
     _folder = '/';
     _includes = [];
+    _musicIncludes = [];
     _error = null;
   }
 
@@ -238,6 +243,7 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
         _root = 'root';
         _folder = '/';
         _includes = [];
+        _musicIncludes = [];
       }
     });
     _notifyParentState();
@@ -252,8 +258,10 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
         ? _accountLabel!
         : (grant.label.isNotEmpty ? grant.label : grant.subject);
     final config = <String, Object?>{
-      ...?(widget.mount?.config),
+      for (final entry in (widget.mount?.config ?? const <String, Object?>{}).entries)
+        if (entry.key != MountKeys.musicIncludePaths) entry.key: entry.value,
       MountKeys.includePaths: _includes,
+      if (_musicIncludes.isNotEmpty) MountKeys.musicIncludePaths: _musicIncludes,
       if (server != null && server.isNotEmpty) MountKeys.driveServer: server,
       MountKeys.driveProvider: _provider,
       MountKeys.driveAccount: _account ?? grant.subject,
@@ -280,17 +288,40 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
     );
   }
 
-  Future<void> _pickScanFolder() async {
+  Future<void> _pickScanFolder({bool isMusic = false}) async {
     final driver = context.read<MountManager>().createDriver(_draft());
     try {
       final folder = await showStorageFolderPicker(context, driver: driver);
       if (mounted && folder != null) {
-        setState(() {
-          if (folder.path == '/') {
-            _includes = [];
-          } else if (!_includes.contains(folder.path)) {
-            _includes = [..._includes, folder.path];
+        final norm = StoragePath.normalize(folder.path);
+        if (isMusic) {
+          if (norm == StoragePath.root) {
+            setState(() => _error = '音乐目录请选择具体的子文件夹（不支持根目录）');
+            return;
           }
+          final nextMusic = _musicIncludes.contains(norm) ? _musicIncludes : [..._musicIncludes, norm];
+          final overlap = StorageMount.validateFolderOverlap(_includes, nextMusic);
+          if (overlap != null) {
+            setState(() => _error = overlap);
+            return;
+          }
+          setState(() {
+            _musicIncludes = nextMusic;
+            _error = null;
+          });
+          return;
+        }
+        final nextVideo = norm == StoragePath.root
+            ? <String>[]
+            : (_includes.contains(norm) ? _includes : [..._includes, norm]);
+        final overlap = StorageMount.validateFolderOverlap(nextVideo, _musicIncludes);
+        if (overlap != null) {
+          setState(() => _error = overlap);
+          return;
+        }
+        setState(() {
+          _includes = nextVideo;
+          _error = null;
         });
       }
     } finally {
@@ -586,6 +617,26 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
       );
     }
 
+    final saved = widget.mount;
+    final canScanSaved = saved != null && saved.canScanOnDevice && !_busy;
+
+    Future<void> scanFolderNow(String path, {required bool isMusic}) async {
+      if (saved == null) return;
+      final configured = isMusic ? saved.musicIncludePaths : saved.configStringList(MountKeys.includePaths);
+      if (!configured.contains(path)) {
+        showAppSnackBar(context, '请先保存挂载配置后再扫描此目录');
+        return;
+      }
+      final scans = context.read<LibraryScanService>();
+      final res = await scans.scanDirectory(saved, path, isMusic: isMusic);
+      if (!mounted) return;
+      if (!res.started) {
+        showErrorSnackBar(this.context, '当前已有扫描任务正在运行或目录不可扫描');
+      } else {
+        showAppSnackBar(this.context, '正在按${isMusic ? '音乐' : '影视'}目录扫描「$path」');
+      }
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -594,12 +645,24 @@ class OAuthDriveFormState extends State<OAuthDriveForm> {
         const MountSectionTitle('扫描目录'),
         if (hasLegacyFolder) ...[_buildLegacyRootBanner(context), const SizedBox(height: 12)],
         MountFoldersCard(
-          title: '扫描目录',
-          emptyText: '扫描整个网盘',
+          title: '影视目录',
+          emptyText: _musicIncludes.isEmpty ? '扫描整个网盘' : '未启用影视扫描（仅扫描音乐目录）',
           paths: _includes,
-          addLabel: t.storage.addScanFolder,
+          addLabel: '添加影视目录',
           onAdd: bound && !_busy ? () => _run(_pickScanFolder) : null,
           onRemove: _busy ? null : (path) => setState(() => _includes.remove(path)),
+          onScanDir: canScanSaved ? (path) => unawaited(scanFolderNow(path, isMusic: false)) : null,
+        ),
+        const SizedBox(height: 12),
+        MountFoldersCard(
+          title: '音乐目录（仅手动全量扫描，不参与自动增量）',
+          emptyText: '未添加音乐目录',
+          paths: _musicIncludes,
+          addLabel: '添加音乐目录',
+          icon: Symbols.library_music_rounded,
+          onAdd: bound && !_busy ? () => _run(() => _pickScanFolder(isMusic: true)) : null,
+          onRemove: _busy ? null : (path) => setState(() => _musicIncludes.remove(path)),
+          onScanDir: canScanSaved ? (path) => unawaited(scanFolderNow(path, isMusic: true)) : null,
         ),
         MountSectionTitle(t.storage.sectionLibrary),
         FocusableTextFormField(

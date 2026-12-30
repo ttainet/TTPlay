@@ -88,6 +88,9 @@ import 'library/library_settings.dart';
 import 'library/local_library_client.dart';
 import 'library/library_scan_service.dart';
 import 'library/library_scanner.dart';
+import 'library/music_cover_cache.dart';
+import 'library/music_scanner.dart';
+import 'library/music_scraper.dart';
 import 'library/scrapers/server_metadata_provider.dart';
 import 'services/companion_remote/lan_identity_store.dart';
 import 'services/companion_remote/lan_pairing_service.dart';
@@ -97,6 +100,8 @@ import 'screens/dlna/dlna_cast_player_screen.dart';
 import 'session/app_session_controller.dart';
 import 'session/app_session_models.dart';
 import 'session/app_session_store.dart';
+import 'aggregator/aggregator_provider.dart';
+import 'aggregator/aggregator_scraper_service.dart';
 import 'iptv/iptv_provider.dart';
 import 'library/member_source_store.dart';
 import 'services/cloud_synced_settings_bridge.dart';
@@ -1702,6 +1707,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
   late final CloudSyncedSettingsBridge _cloudSyncedSettingsBridge;
   late final TtplaySessionBinder _ttplaySessionBinder;
   late final IptvProvider _iptvProvider;
+  late final AggregatorProvider _aggregatorProvider;
   late final DownloadManagerService _downloadManager;
   late final OfflineWatchSyncService _offlineWatchSyncService;
   late final ConnectionRegistry _connections;
@@ -1786,10 +1792,16 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
         }
       },
     );
+    final musicScraper = MusicScraper(
+      repository: _libraryRepository,
+      resolveEndpoint: () async =>
+          ServerMetadataProvider.officialEndpoint(_appSessionController.selfHostedSession),
+    );
     _localLibraryClient = LocalLibraryClient(
       repository: _libraryRepository,
       mounts: _mountManager,
       scrapeRunner: _libraryScrapeRunner,
+      musicScraper: musicScraper,
       onPostersRestored: () => _libraryScanService.notifyLibraryChanged(),
     );
     final scanRandom = math.Random();
@@ -1798,6 +1810,12 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
       scanner: LibraryScanner(_appDatabase, _libraryRepository),
       mounts: _mountManager,
       scrape: _libraryScrapeRunner.scrapePending,
+      musicScanner: MusicScanner(_libraryRepository),
+      scrapeMusic: musicScraper.scrapePending,
+      musicCoverCacheProvider: () async {
+        final appDir = await getApplicationSupportDirectory();
+        return MusicCoverCache(p.join(appDir.path, 'music_covers'));
+      },
       backgroundIntervalProvider: () => PlatformDetector.isDesktopOS()
           ? LibraryScanService.automaticInterval
           : Duration(minutes: 3, seconds: scanRandom.nextInt(31)),
@@ -1821,6 +1839,15 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
     _iptvProvider = IptvProvider(sourceStore: MemberSourceStore(_appDatabase));
     unawaited(_iptvProvider.loadLocalSources());
     _syncConfigStore = SyncConfigStore(_appDatabase);
+    _aggregatorProvider = AggregatorProvider(
+      syncConfigStore: _syncConfigStore,
+      database: _appDatabase,
+      scraperService: AggregatorScraperService(
+        sessionProvider: () => _appSessionController.selfHostedSession,
+        librarySettingsStore: _librarySettingsStore,
+      ),
+    );
+    unawaited(_aggregatorProvider.initialize());
     _cloudSyncedSettingsBridge = CloudSyncedSettingsBridge(widget.settings);
     _ttplaySessionBinder = TtplaySessionBinder(
       sessionController: _appSessionController,
@@ -1831,6 +1858,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
       onLocalLibraryMutated: _libraryScanService.notifyLibraryChanged,
     );
     _ttplaySessionBinder.attachIptvProvider(_iptvProvider);
+    _ttplaySessionBinder.attachAggregatorProvider(_aggregatorProvider);
     _libraryScanService.onCatalogChanged = (_) => _ttplaySessionBinder.scheduleCatalogSync();
     if (bootstrap?.loginMode != null) {
       unawaited(_appSessionController.initialize());
@@ -2012,6 +2040,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
     _ttplaySessionBinder.dispose();
     _syncConfigStore.dispose();
     _iptvProvider.dispose();
+    _aggregatorProvider.dispose();
     _appSessionController.dispose();
     await _appDatabase.close();
   }
@@ -2034,6 +2063,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
       _ttplaySessionBinder.dispose();
       _syncConfigStore.dispose();
       _iptvProvider.dispose();
+      _aggregatorProvider.dispose();
       _appSessionController.dispose();
       _libraryEventService.dispose();
       _downloadManager.dispose();
@@ -2305,6 +2335,7 @@ class _MainAppState extends State<MainApp> with WidgetsBindingObserver {
         Provider<SyncConfigStore>.value(value: _syncConfigStore),
         ChangeNotifierProvider<TtplaySessionBinder>.value(value: _ttplaySessionBinder),
         ChangeNotifierProvider<IptvProvider>.value(value: _iptvProvider),
+        ChangeNotifierProvider<AggregatorProvider>.value(value: _aggregatorProvider),
         Provider<ConnectionRegistry>.value(value: _connections),
         Provider<ProfileRegistry>(create: (_) => ProfileRegistry(_appDatabase)),
         Provider<ProfileConnectionRegistry>.value(value: _profileConnections),

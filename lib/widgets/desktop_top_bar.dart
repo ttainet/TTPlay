@@ -53,6 +53,7 @@ class DesktopTopBar extends StatelessWidget {
     this.onOpenMusic,
     this.onToggleFullscreen,
     this.isFullscreen = false,
+    this.isMusicTab = false,
   });
 
   final String title;
@@ -67,6 +68,7 @@ class DesktopTopBar extends StatelessWidget {
   final VoidCallback? onOpenMusic;
   final VoidCallback? onToggleFullscreen;
   final bool isFullscreen;
+  final bool isMusicTab;
 
   @override
   Widget build(BuildContext context) {
@@ -156,7 +158,12 @@ class DesktopTopBar extends StatelessWidget {
         ],
         Flexible(child: titleWidget),
         const SizedBox(width: 8),
-        ConstrainedBox(constraints: const BoxConstraints(maxWidth: 150), child: const LibraryStatusIndicator()),
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 150),
+          child: LibraryStatusIndicator(
+            domain: isMusicTab ? LibraryStatusDomain.videoOnly : LibraryStatusDomain.all,
+          ),
+        ),
       ],
     );
 
@@ -164,9 +171,17 @@ class DesktopTopBar extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.end,
       mainAxisSize: showSearchPill ? MainAxisSize.max : MainAxisSize.min,
       children: [
+        if (isMusicTab)
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 190),
+            child: const LibraryStatusIndicator(
+              domain: LibraryStatusDomain.musicOnly,
+              allowMusicCancel: true,
+            ),
+          ),
         _BarIconButton(
           icon: Symbols.refresh_rounded,
-          tooltip: syncing ? '同步中…' : t.common.refresh,
+          tooltip: isMusicTab ? (syncing ? '同步中…' : '刷新音乐页面') : (syncing ? '同步中…' : t.common.refresh),
           enabled: !syncing,
           spinning: syncing,
           extent: buttonExtent,

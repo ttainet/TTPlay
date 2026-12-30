@@ -9,12 +9,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"ttplay/media_library/internal/applog"
 	"ttplay/media_library/internal/db"
+)
+
+const (
+	searchStaleRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
+	maxDanmakuCommentFiles       = 10000
+	maxDanmakuPayloadBytes int64 = 32 * 1024 * 1024
 )
 
 type Service struct {
@@ -141,15 +148,27 @@ func (s *Service) rawMatch(ctx context.Context, cfg db.ServerSettings, fileName 
 	// Old match entries discarded the upstream isMatched flag and cannot be trusted.
 	cacheKey := hashKey("match:v2:" + strings.ToLower(fileName))
 	val, err := s.flight.Do(cacheKey, func() (any, error) {
+		var stale MatchResult
+		hasStale := false
 		if !refresh && ttlMs > 0 {
-			if cached, ok := s.loadSearchCache(cacheKey, &MatchResult{}); ok {
-				res := *cached.(*MatchResult)
-				res.Cached = true
-				return res, nil
+			var cached MatchResult
+			if fresh, loaded := s.loadSearchCacheWithStale(cacheKey, &cached); loaded {
+				if fresh {
+					cached.Cached = true
+					return cached, nil
+				}
+				if len(cached.Matches) > 0 {
+					stale = cached
+					hasStale = true
+				}
 			}
 		}
 		res, err := s.matchUpstream(ctx, cfg, fileName)
 		if err != nil {
+			if !refresh && hasStale {
+				stale.Cached = true
+				return stale, nil
+			}
 			return MatchResult{}, err
 		}
 		if len(res.Matches) > 0 && ttlMs > 0 {
@@ -176,23 +195,35 @@ func (s *Service) SearchAnime(ctx context.Context, keyword string, refresh bool)
 	ttlMs := hoursToTTLMs(cfg.DanmuSearchCacheHours)
 	cacheKey := hashKey("search:" + strings.ToLower(kw))
 	if !refresh && ttlMs > 0 {
-		if cached, ok := s.loadSearchCache(cacheKey, &SearchResult{}); ok {
-			res := cached.(*SearchResult)
-			res.Cached = true
-			return *res, nil
+		var cached SearchResult
+		if fresh, loaded := s.loadSearchCacheWithStale(cacheKey, &cached); loaded && fresh {
+			cached.Cached = true
+			return cached, nil
 		}
 	}
 
 	val, err := s.flight.Do(cacheKey, func() (any, error) {
+		var stale SearchResult
+		hasStale := false
 		if !refresh && ttlMs > 0 {
-			if cached, ok := s.loadSearchCache(cacheKey, &SearchResult{}); ok {
-				res := cached.(*SearchResult)
-				res.Cached = true
-				return *res, nil
+			var cached SearchResult
+			if fresh, loaded := s.loadSearchCacheWithStale(cacheKey, &cached); loaded {
+				if fresh {
+					cached.Cached = true
+					return cached, nil
+				}
+				if len(cached.Animes) > 0 {
+					stale = cached
+					hasStale = true
+				}
 			}
 		}
 		res, err := s.searchAnimeUpstream(ctx, cfg, kw)
 		if err != nil {
+			if !refresh && hasStale {
+				stale.Cached = true
+				return stale, nil
+			}
 			return SearchResult{}, err
 		}
 		if len(res.Animes) > 0 && ttlMs > 0 {
@@ -219,23 +250,35 @@ func (s *Service) GetBangumi(ctx context.Context, animeID string, refresh bool) 
 	ttlMs := hoursToTTLMs(cfg.DanmuSearchCacheHours)
 	cacheKey := hashKey("bangumi:" + id)
 	if !refresh && ttlMs > 0 {
-		if cached, ok := s.loadSearchCache(cacheKey, &BangumiDetail{}); ok {
-			res := cached.(*BangumiDetail)
-			res.Cached = true
-			return *res, nil
+		var cached BangumiDetail
+		if fresh, loaded := s.loadSearchCacheWithStale(cacheKey, &cached); loaded && fresh {
+			cached.Cached = true
+			return cached, nil
 		}
 	}
 
 	val, err := s.flight.Do(cacheKey, func() (any, error) {
+		var stale BangumiDetail
+		hasStale := false
 		if !refresh && ttlMs > 0 {
-			if cached, ok := s.loadSearchCache(cacheKey, &BangumiDetail{}); ok {
-				res := cached.(*BangumiDetail)
-				res.Cached = true
-				return *res, nil
+			var cached BangumiDetail
+			if fresh, loaded := s.loadSearchCacheWithStale(cacheKey, &cached); loaded {
+				if fresh {
+					cached.Cached = true
+					return cached, nil
+				}
+				if len(cached.Episodes) > 0 {
+					stale = cached
+					hasStale = true
+				}
 			}
 		}
 		res, err := s.getBangumiUpstream(ctx, cfg, id)
 		if err != nil {
+			if !refresh && hasStale {
+				stale.Cached = true
+				return stale, nil
+			}
 			return BangumiDetail{}, err
 		}
 		if len(res.Episodes) > 0 && ttlMs > 0 {
@@ -267,6 +310,7 @@ func (s *Service) GetComments(ctx context.Context, episodeID, sourceURL string, 
 		cacheKey = hashKey("ep:" + ep)
 	}
 
+	cacheEnabled := cfg.DanmuCommentCacheHours != 0
 	ttlMs := hoursToTTLMs(cfg.DanmuCommentCacheHours)
 	applyLimit := func(res CommentsResult) CommentsResult {
 		if res.TotalCount == 0 && len(res.Comments) > 0 {
@@ -285,27 +329,45 @@ func (s *Service) GetComments(ctx context.Context, episodeID, sourceURL string, 
 		return res
 	}
 
-	if !refresh && ttlMs > 0 {
-		if cached, ok := s.loadCommentCache(cacheKey); ok {
+	if !refresh && cacheEnabled {
+		if cached, fresh, _ := s.loadCommentCacheWithStale(cacheKey); fresh {
 			cached.Cached = true
 			return applyLimit(cached), nil
 		}
 	}
 
 	val, err := s.flight.Do(cacheKey, func() (any, error) {
-		if !refresh && ttlMs > 0 {
-			if cached, ok := s.loadCommentCache(cacheKey); ok {
+		var stale CommentsResult
+		hasStale := false
+		if !refresh && cacheEnabled {
+			cached, fresh, loadedStale := s.loadCommentCacheWithStale(cacheKey)
+			if fresh {
 				cached.Cached = true
 				return cached, nil
+			}
+			if loadedStale {
+				stale = cached
+				hasStale = true
 			}
 		}
 		res, err := s.getCommentsUpstream(ctx, cfg, ep, src)
 		if err != nil {
+			if !refresh && cacheEnabled && hasStale {
+				stale.Cached = true
+				return stale, nil
+			}
 			return CommentsResult{}, err
 		}
 		// Never cache empty comment responses so transient upstream failures don't poison cache.
 		// Always cache full unsampled comments so per-client/setting limit changes take effect cleanly.
-		if len(res.Comments) > 0 && ttlMs > 0 {
+		if len(res.Comments) == 0 {
+			if !refresh && cacheEnabled && hasStale {
+				stale.Cached = true
+				return stale, nil
+			}
+			return res, nil
+		}
+		if cacheEnabled {
 			s.saveCommentCache(cacheKey, res, ttlMs)
 		}
 		return res, nil
@@ -347,6 +409,7 @@ func (s *Service) CacheStats() CacheStats {
 	rdb := s.store.ReadDB()
 	_ = rdb.QueryRow(`SELECT COUNT(*) FROM danmaku_search_cache`).Scan(&st.Searches)
 	_ = rdb.QueryRow(`SELECT COUNT(*) FROM danmaku_comment_cache`).Scan(&st.Comments)
+	st.DiskBytes = db.DirCacheSummary(filepath.Join(s.store.DataDir(), db.DanmakuCacheDirName)).Bytes
 	return st
 }
 
@@ -359,13 +422,16 @@ func (s *Service) ClearCache(scope string) (int64, CacheStats, error) {
 		norm = "all"
 	}
 	var tables []string
+	clearFiles := false
 	switch norm {
 	case "all":
 		tables = []string{"danmaku_search_cache", "danmaku_comment_cache"}
+		clearFiles = true
 	case "search":
 		tables = []string{"danmaku_search_cache"}
 	case "comments", "comment":
 		tables = []string{"danmaku_comment_cache"}
+		clearFiles = true
 	default:
 		return 0, CacheStats{}, fmt.Errorf("%w: unknown danmaku cache scope %q", ErrInvalidInput, scope)
 	}
@@ -378,6 +444,9 @@ func (s *Service) ClearCache(scope string) (int64, CacheStats, error) {
 		n, _ := res.RowsAffected()
 		deleted += n
 	}
+	if clearFiles {
+		_ = db.ClearCacheDir(s.store.DataDir(), db.DanmakuCacheDirName)
+	}
 	applog.Infof("danmaku", "已清理弹幕缓存 scope=%s 删除=%d 条", norm, deleted)
 	return deleted, s.CacheStats(), nil
 }
@@ -386,12 +455,38 @@ func (s *Service) CleanupExpiredCache() error {
 	if s.store == nil {
 		return nil
 	}
-	now := s.nowFn()
-	if _, err := s.store.DB().Exec(`DELETE FROM danmaku_search_cache WHERE expires_at <= ?`, now); err != nil {
+	searchCutoff := s.nowFn() - searchStaleRetentionMs
+	if _, err := s.store.DB().Exec(`DELETE FROM danmaku_search_cache WHERE expires_at > 0 AND expires_at <= ?`, searchCutoff); err != nil {
 		return err
 	}
-	if _, err := s.store.DB().Exec(`DELETE FROM danmaku_comment_cache WHERE expires_at <= ?`, now); err != nil {
+	var count int64
+	if err := s.store.ReadDB().QueryRow(`SELECT COUNT(*) FROM danmaku_comment_cache`).Scan(&count); err != nil {
 		return err
+	}
+	if count <= maxDanmakuCommentFiles {
+		return nil
+	}
+	excess := count - maxDanmakuCommentFiles
+	rows, err := s.store.ReadDB().Query(
+		`SELECT cache_key FROM danmaku_comment_cache ORDER BY fetched_at ASC LIMIT ?`,
+		excess,
+	)
+	if err != nil {
+		return err
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		if rows.Scan(&k) == nil && k != "" {
+			keys = append(keys, k)
+		}
+	}
+	_ = rows.Close()
+	for _, k := range keys {
+		if _, err := s.store.DB().Exec(`DELETE FROM danmaku_comment_cache WHERE cache_key = ?`, k); err != nil {
+			return err
+		}
+		db.RemoveCacheFile(db.DanmakuCommentFilePath(s.store.DataDir(), k))
 	}
 	return nil
 }
@@ -401,9 +496,9 @@ func hashKey(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Service) loadSearchCache(key string, dst any) (any, bool) {
+func (s *Service) loadSearchCacheWithStale(key string, dst any) (fresh bool, loaded bool) {
 	if s.store == nil {
-		return nil, false
+		return false, false
 	}
 	var payload string
 	var exp int64
@@ -411,13 +506,13 @@ func (s *Service) loadSearchCache(key string, dst any) (any, bool) {
 		`SELECT payload_json, expires_at FROM danmaku_search_cache WHERE cache_key = ?`,
 		key,
 	).Scan(&payload, &exp)
-	if err != nil || exp <= s.nowFn() {
-		return nil, false
+	if err != nil || payload == "" {
+		return false, false
 	}
 	if err := json.Unmarshal([]byte(payload), dst); err != nil {
-		return nil, false
+		return false, false
 	}
-	return dst, true
+	return exp == 0 || exp > s.nowFn(), true
 }
 
 func (s *Service) saveSearchCache(key string, payload any, ttlMs int64) {
@@ -435,9 +530,9 @@ func (s *Service) saveSearchCache(key string, payload any, ttlMs int64) {
 	)
 }
 
-func (s *Service) loadCommentCache(key string) (CommentsResult, bool) {
+func (s *Service) loadCommentCacheWithStale(key string) (CommentsResult, bool, bool) {
 	if s.store == nil {
-		return CommentsResult{}, false
+		return CommentsResult{}, false, false
 	}
 	var payload string
 	var exp int64
@@ -445,18 +540,35 @@ func (s *Service) loadCommentCache(key string) (CommentsResult, bool) {
 		`SELECT payload_json, expires_at FROM danmaku_comment_cache WHERE cache_key = ?`,
 		key,
 	).Scan(&payload, &exp)
-	if errors.Is(err, sql.ErrNoRows) || err != nil || exp <= s.nowFn() {
-		return CommentsResult{}, false
+	if errors.Is(err, sql.ErrNoRows) || err != nil {
+		return CommentsResult{}, false, false
 	}
-	var out CommentsResult
-	if err := json.Unmarshal([]byte(payload), &out); err != nil {
-		return CommentsResult{}, false
+	fresh := exp == 0 || exp > s.nowFn()
+	diskPath := db.DanmakuCommentFilePath(s.store.DataDir(), key)
+	if raw, ok, rErr := db.ReadGzipCacheFile(diskPath, maxDanmakuPayloadBytes); rErr == nil && ok {
+		var out CommentsResult
+		if json.Unmarshal(raw, &out) == nil {
+			return out, fresh, len(out.Comments) > 0
+		}
 	}
-	return out, true
+	if payload != "" {
+		var out CommentsResult
+		if json.Unmarshal([]byte(payload), &out) == nil {
+			// Legacy SQLite row: migrate lazily to disk gzip and clear inline JSON.
+			if wErr := db.WriteGzipCacheFile(diskPath, []byte(payload)); wErr == nil {
+				_, _ = s.store.DB().Exec(
+					`UPDATE danmaku_comment_cache SET payload_json = '' WHERE cache_key = ?`,
+					key,
+				)
+			}
+			return out, fresh, len(out.Comments) > 0
+		}
+	}
+	return CommentsResult{}, false, false
 }
 
 func (s *Service) saveCommentCache(key string, res CommentsResult, ttlMs int64) {
-	if s.store == nil || ttlMs <= 0 {
+	if s.store == nil {
 		return
 	}
 	raw, err := json.Marshal(res)
@@ -464,10 +576,20 @@ func (s *Service) saveCommentCache(key string, res CommentsResult, ttlMs int64) 
 		return
 	}
 	now := s.nowFn()
+	exp := int64(0)
+	if ttlMs > 0 {
+		exp = now + ttlMs
+	}
+	inlinePayload := ""
+	diskPath := db.DanmakuCommentFilePath(s.store.DataDir(), key)
+	if wErr := db.WriteGzipCacheFile(diskPath, raw); wErr != nil {
+		applog.Warnf("danmaku", "写入弹幕磁盘缓存失败，回退 SQLite (%s): %v", key, wErr)
+		inlinePayload = string(raw)
+	}
 	_, _ = s.store.DB().Exec(
 		`INSERT OR REPLACE INTO danmaku_comment_cache(cache_key, episode_id, source_url, video_duration, comment_count, payload_json, fetched_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		key, res.EpisodeID, res.SourceURL, res.VideoDuration, res.TotalCount, string(raw), now, now+ttlMs,
+		key, res.EpisodeID, res.SourceURL, res.VideoDuration, res.TotalCount, inlinePayload, now, exp,
 	)
 }
 

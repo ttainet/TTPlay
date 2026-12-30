@@ -4,10 +4,12 @@ import {
   ChevronUp,
   Loader2,
   MessageSquareText,
+  Music,
   Palette,
   Save,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Wifi,
 } from 'lucide-react';
 import { DriveAppSettings } from '../components/DriveAppSettings';
@@ -15,7 +17,7 @@ import { api } from '../api/client';
 import { CustomSelect, RadioCardGroup } from '../components/CustomSelect';
 import { CardListSkeleton } from '../components/Skeletons';
 import { useApp } from '../contexts/AppContext';
-import type { AccentTheme, DanmakuCacheStats, DanmakuProvider, MetadataProvider, ServerSettings, SubtitleProvider } from '../types';
+import type { AccentTheme, DanmakuCacheStats, DanmakuProvider, MetadataProvider, MusicCacheStats, MusicProvider, ServerSettings, SubtitleCacheStats, SubtitleProvider } from '../types';
 
 const LANG_OPTIONS = [
   { value: 'zh-CN', label: '简体中文 (zh-CN)', description: '优先拉取中文标题、简介与海报' },
@@ -37,13 +39,13 @@ const ToggleSwitch: React.FC<{ checked: boolean; onChange: (next: boolean) => vo
 
 export const SettingsPage: React.FC = () => {
   const { accentTheme, setAccentTheme, setServerNameLocal, toast } = useApp();
-  const [tab, setTab] = useState<'scraper' | 'danmaku' | 'recognition' | 'appearance' | 'drives'>('scraper');
+  const [tab, setTab] = useState<'scraper' | 'music' | 'danmaku' | 'recognition' | 'appearance' | 'drives'>('scraper');
   const [settings, setSettings] = useState<ServerSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const [testingTmdb, setTestingTmdb] = useState(false);
-  const [testingProvider, setTestingProvider] = useState<MetadataProvider | SubtitleProvider | DanmakuProvider | ''>('');
+  const [testingProvider, setTestingProvider] = useState<MetadataProvider | SubtitleProvider | DanmakuProvider | MusicProvider | ''>('');
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   // Basic & TMDB
@@ -99,10 +101,31 @@ export const SettingsPage: React.FC = () => {
   const [danmuPreferredPlatforms, setDanmuPreferredPlatforms] = useState('');
   const [danmuTimeoutSec, setDanmuTimeoutSec] = useState(30);
   const [danmuSearchCacheHours, setDanmuSearchCacheHours] = useState(6);
-  const [danmuCommentCacheHours, setDanmuCommentCacheHours] = useState(168);
+  const [danmuCommentCacheHours, setDanmuCommentCacheHours] = useState('168');
   const [danmuMaxComments, setDanmuMaxComments] = useState(0);
   const [danmuStats, setDanmuStats] = useState<DanmakuCacheStats | null>(null);
   const [clearingDanmuCache, setClearingDanmuCache] = useState(false);
+  const [subStats, setSubStats] = useState<SubtitleCacheStats | null>(null);
+  const [clearingSubCache, setClearingSubCache] = useState(false);
+
+  // Music metadata providers
+  const [musicItunes, setMusicItunes] = useState(true);
+  const [musicItunesBase, setMusicItunesBase] = useState('');
+  const [musicDeezer, setMusicDeezer] = useState(true);
+  const [musicDeezerBase, setMusicDeezerBase] = useState('');
+  const [musicMb, setMusicMb] = useState(true);
+  const [musicMbBase, setMusicMbBase] = useState('');
+  const [musicLrclib, setMusicLrclib] = useState(true);
+  const [musicLrclibBase, setMusicLrclibBase] = useState('');
+  const [musicAudiodb, setMusicAudiodb] = useState(false);
+  const [musicAudiodbBase, setMusicAudiodbBase] = useState('');
+  const [musicAudiodbKey, setMusicAudiodbKey] = useState('');
+  const [musicLastfm, setMusicLastfm] = useState(false);
+  const [musicLastfmBase, setMusicLastfmBase] = useState('');
+  const [musicLastfmKey, setMusicLastfmKey] = useState('');
+  const [musicCustomBase, setMusicCustomBase] = useState('');
+  const [musicStats, setMusicStats] = useState<MusicCacheStats | null>(null);
+  const [clearingMusicCache, setClearingMusicCache] = useState(false);
 
   const [customWords, setCustomWords] = useState('');
 
@@ -161,8 +184,23 @@ export const SettingsPage: React.FC = () => {
       setDanmuPreferredPlatforms(s.danmu_preferred_platforms || '');
       setDanmuTimeoutSec(s.danmu_timeout_sec || 30);
       setDanmuSearchCacheHours(s.danmu_search_cache_hours ?? 6);
-      setDanmuCommentCacheHours(s.danmu_comment_cache_hours ?? 168);
+      setDanmuCommentCacheHours(String(s.danmu_comment_cache_hours ?? 168));
       setDanmuMaxComments(s.danmu_max_comments ?? 0);
+      setMusicItunes(s.music_itunes_enabled !== false);
+      setMusicItunesBase(s.music_itunes_api_base || '');
+      setMusicDeezer(s.music_deezer_enabled !== false);
+      setMusicDeezerBase(s.music_deezer_api_base || '');
+      setMusicMb(s.music_musicbrainz_enabled !== false);
+      setMusicMbBase(s.music_musicbrainz_api_base || '');
+      setMusicLrclib(s.music_lrclib_enabled !== false);
+      setMusicLrclibBase(s.music_lrclib_api_base || '');
+      setMusicAudiodb(Boolean(s.music_audiodb_enabled));
+      setMusicAudiodbBase(s.music_audiodb_api_base || '');
+      setMusicAudiodbKey('');
+      setMusicLastfm(Boolean(s.music_lastfm_enabled));
+      setMusicLastfmBase(s.music_lastfm_api_base || '');
+      setMusicLastfmKey('');
+      setMusicCustomBase(s.music_custom_api_base || '');
       setCustomWords(s.custom_recognition_words || '');
     },
     [setAccentTheme]
@@ -171,13 +209,21 @@ export const SettingsPage: React.FC = () => {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [res, dmStatsRes] = await Promise.all([
+      const [res, dmStatsRes, subStatsRes, musicStatsRes] = await Promise.all([
         api.getSettings(),
         api.danmakuStats().catch(() => null),
+        api.subtitleStats().catch(() => null),
+        api.musicStats().catch(() => null),
       ]);
       apply(res.settings);
       if (dmStatsRes?.stats) {
         setDanmuStats(dmStatsRes.stats);
+      }
+      if (subStatsRes?.stats) {
+        setSubStats(subStatsRes.stats);
+      }
+      if (musicStatsRes?.stats) {
+        setMusicStats(musicStatsRes.stats);
       }
     } catch (err) {
       toast((err as Error).message, 'error');
@@ -230,10 +276,29 @@ export const SettingsPage: React.FC = () => {
         danmu_preferred_platforms: danmuPreferredPlatforms.trim(),
         danmu_timeout_sec: Math.min(120, Math.max(5, Number(danmuTimeoutSec) || 30)),
         danmu_search_cache_hours: Math.min(168, Math.max(0, Number(danmuSearchCacheHours) || 0)),
-        danmu_comment_cache_hours: Math.min(720, Math.max(0, Number(danmuCommentCacheHours) || 0)),
+        danmu_comment_cache_hours: (() => {
+          const trimmed = danmuCommentCacheHours.trim();
+          const parsed = trimmed === '' ? NaN : Number(trimmed);
+          return Number.isFinite(parsed) ? Math.min(720, Math.max(-1, Math.trunc(parsed))) : 168;
+        })(),
         danmu_max_comments: Math.min(200000, Math.max(0, Number(danmuMaxComments) || 0)),
+        music_itunes_enabled: musicItunes,
+        music_itunes_api_base: musicItunesBase.trim(),
+        music_deezer_enabled: musicDeezer,
+        music_deezer_api_base: musicDeezerBase.trim(),
+        music_musicbrainz_enabled: musicMb,
+        music_musicbrainz_api_base: musicMbBase.trim(),
+        music_lrclib_enabled: musicLrclib,
+        music_lrclib_api_base: musicLrclibBase.trim(),
+        music_audiodb_enabled: musicAudiodb,
+        music_audiodb_api_base: musicAudiodbBase.trim(),
+        music_lastfm_enabled: musicLastfm,
+        music_lastfm_api_base: musicLastfmBase.trim(),
+        music_custom_api_base: musicCustomBase.trim(),
         custom_recognition_words: customWords,
       };
+      if (musicAudiodbKey.trim()) patch.music_audiodb_api_key = musicAudiodbKey.trim();
+      if (musicLastfmKey.trim()) patch.music_lastfm_api_key = musicLastfmKey.trim();
       if (tmdbKey.trim()) patch.tmdb_api_key = tmdbKey.trim();
       if (bangumiToken.trim()) patch.bangumi_token = bangumiToken.trim();
       if (doubanCookie.trim()) patch.douban_cookie = doubanCookie.trim();
@@ -277,7 +342,7 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const testProv = async (provider: MetadataProvider | SubtitleProvider | DanmakuProvider) => {
+  const testProv = async (provider: MetadataProvider | SubtitleProvider | DanmakuProvider | MusicProvider) => {
     if (testingProvider) return;
     setTestingProvider(provider);
     try {
@@ -305,6 +370,18 @@ export const SettingsPage: React.FC = () => {
             ? openSubBase.trim() || undefined
             : provider === 'danmu_api'
             ? danmuBase.trim() || undefined
+            : provider === 'itunes'
+            ? musicItunesBase.trim() || undefined
+            : provider === 'deezer'
+            ? musicDeezerBase.trim() || undefined
+            : provider === 'mb'
+            ? musicMbBase.trim() || undefined
+            : provider === 'lrclib'
+            ? musicLrclibBase.trim() || undefined
+            : provider === 'theaudiodb'
+            ? musicAudiodbBase.trim() || undefined
+            : provider === 'lastfm'
+            ? musicLastfmBase.trim() || undefined
             : undefined,
         token:
           provider === 'bangumi'
@@ -322,6 +399,10 @@ export const SettingsPage: React.FC = () => {
             ? subdlKey.trim() || undefined
             : provider === 'opensubtitles'
             ? openSubKey.trim() || undefined
+            : provider === 'theaudiodb'
+            ? musicAudiodbKey.trim() || undefined
+            : provider === 'lastfm'
+            ? musicLastfmKey.trim() || undefined
             : undefined,
         pin: provider === 'tvdb' ? tvdbPin.trim() || undefined : undefined,
       });
@@ -330,6 +411,20 @@ export const SettingsPage: React.FC = () => {
       toast(`${provider.toUpperCase()} 测试失败：${(err as Error).message}`, 'error');
     } finally {
       setTestingProvider('');
+    }
+  };
+
+  const handleClearMusicCache = async () => {
+    if (clearingMusicCache) return;
+    setClearingMusicCache(true);
+    try {
+      const res = await api.clearMusicCache('all');
+      setMusicStats(res.stats);
+      toast(`已清空 ${res.deleted} 条音乐元数据缓存`, 'success');
+    } catch (err) {
+      toast(`清空音乐缓存失败：${(err as Error).message}`, 'error');
+    } finally {
+      setClearingMusicCache(false);
     }
   };
 
@@ -344,6 +439,20 @@ export const SettingsPage: React.FC = () => {
       toast(`清空弹幕缓存失败：${(err as Error).message}`, 'error');
     } finally {
       setClearingDanmuCache(false);
+    }
+  };
+
+  const handleClearSubCache = async () => {
+    if (clearingSubCache) return;
+    setClearingSubCache(true);
+    try {
+      const res = await api.clearSubtitleCache('all');
+      setSubStats(res.stats);
+      toast(`已清空 ${res.deleted} 条字幕缓存`, 'success');
+    } catch (err) {
+      toast(`清空字幕缓存失败：${(err as Error).message}`, 'error');
+    } finally {
+      setClearingSubCache(false);
     }
   };
 
@@ -580,6 +689,9 @@ export const SettingsPage: React.FC = () => {
           <button type="button" className={`tab-btn ${tab === 'scraper' ? 'active' : ''}`} onClick={() => setTab('scraper')}>
             <Sparkles size={14} /> 刮削与数据源
           </button>
+          <button type="button" className={`tab-btn ${tab === 'music' ? 'active' : ''}`} onClick={() => setTab('music')}>
+            <Music size={14} /> 音乐刮削与歌词
+          </button>
           <button type="button" className={`tab-btn ${tab === 'drives' ? 'active' : ''}`} onClick={() => setTab('drives')}>
             网盘授权
           </button>
@@ -600,6 +712,129 @@ export const SettingsPage: React.FC = () => {
       ) : (
         <>
           {tab === 'drives' && <DriveAppSettings />}
+          {tab === 'music' && (
+            <div className="page-stack">
+              <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                <div className="card-title-row" style={{ marginBottom: 0 }}>
+                  <div>
+                    <h3 className="card-title">音乐元数据与歌词缓存</h3>
+                    <div className="muted-sm" style={{ marginTop: 4 }}>
+                      老专辑永久缓存，新专辑与歌手按周期自动刷新，封面统一走本地磁盘图片代理缓存
+                    </div>
+                  </div>
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleClearMusicCache()} disabled={clearingMusicCache}>
+                    {clearingMusicCache ? <Loader2 size={14} className="spin" /> : <Trash2 size={14} />}
+                    清空音乐缓存
+                  </button>
+                </div>
+                {musicStats && (
+                  <div className="flex-row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span className="tag">歌手：{musicStats.artists}</span>
+                    <span className="tag">专辑：{musicStats.albums}</span>
+                    <span className="tag">指纹识别：{musicStats.identify}</span>
+                    <span className="tag">搜索：{musicStats.searches}</span>
+                    <span className="tag">歌词：{musicStats.lyrics}</span>
+                  </div>
+                )}
+              </div>
+
+              {(
+                [
+                  { key: 'itunes' as MusicProvider, title: 'iTunes Search / Lookup', badge: '免 Key · 华语/欧美主力', desc: '提供精准华语/日韩/欧美专辑结构、发行年、流派与 600px+ 高清专辑封面。', enabled: musicItunes, setEnabled: setMusicItunes, base: musicItunesBase, setBase: setMusicItunesBase },
+                  { key: 'deezer' as MusicProvider, title: 'Deezer Public API', badge: '免 Key · 歌手头像主力', desc: '补全歌手高清人像（500–1000px）及专辑曲目候选。', enabled: musicDeezer, setEnabled: setMusicDeezer, base: musicDeezerBase, setBase: setMusicDeezerBase },
+                  { key: 'mb' as MusicProvider, title: 'MusicBrainz + Cover Art Archive', badge: '免 Key · MBID/ISRC 精确源', desc: '权威多碟结构、发行类型（专辑/EP/Live/合辑）与 ISRC 精确匹配，内置 1 req/s 限流保护。', enabled: musicMb, setEnabled: setMusicMb, base: musicMbBase, setBase: setMusicMbBase },
+                  { key: 'lrclib' as MusicProvider, title: 'LRCLIB 在线歌词', badge: '免 Key · 逐行同步 LRC', desc: '按歌手、歌名与时长精准拉取时间轴同步歌词，纯音乐未命中结果自动负缓存。', enabled: musicLrclib, setEnabled: setMusicLrclib, base: musicLrclibBase, setBase: setMusicLrclibBase },
+                  {
+                    key: 'theaudiodb' as MusicProvider,
+                    title: 'TheAudioDB',
+                    badge: settings?.music_audiodb_api_key_set ? '已配置 Key' : '可选 · 歌手大图/简介',
+                    desc: '提供歌手背景横幅、透明 Logo 与传记信息，需填写 API Key。',
+                    enabled: musicAudiodb,
+                    setEnabled: setMusicAudiodb,
+                    base: musicAudiodbBase,
+                    setBase: setMusicAudiodbBase,
+                    keyField: (
+                      <div className="field">
+                        <label>TheAudioDB API Key</label>
+                        <input
+                          className="input"
+                          type="password"
+                          placeholder={settings?.music_audiodb_api_key_set ? `已配置 (${settings.music_audiodb_api_key_masked || '****'})，留空保持不变` : '填写 TheAudioDB API Key'}
+                          value={musicAudiodbKey}
+                          onChange={(e) => setMusicAudiodbKey(e.target.value)}
+                        />
+                      </div>
+                    ),
+                  },
+                  {
+                    key: 'lastfm' as MusicProvider,
+                    title: 'Last.fm',
+                    badge: settings?.music_lastfm_api_key_set ? '已配置 Key' : '可选 · 传记/流派标签',
+                    desc: '补充歌手简介与社区流派标签，需填写 API Key。',
+                    enabled: musicLastfm,
+                    setEnabled: setMusicLastfm,
+                    base: musicLastfmBase,
+                    setBase: setMusicLastfmBase,
+                    keyField: (
+                      <div className="field">
+                        <label>Last.fm API Key</label>
+                        <input
+                          className="input"
+                          type="password"
+                          placeholder={settings?.music_lastfm_api_key_set ? `已配置 (${settings.music_lastfm_api_key_masked || '****'})，留空保持不变` : '填写 Last.fm API Key'}
+                          value={musicLastfmKey}
+                          onChange={(e) => setMusicLastfmKey(e.target.value)}
+                        />
+                      </div>
+                    ),
+                  },
+                ]
+              ).map((p) => (
+                <div className="card-box" key={p.key} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="card-title-row" style={{ marginBottom: 0 }}>
+                    <div>
+                      <h3 className="card-title">
+                        {p.title} <span className="tag">{p.badge}</span>
+                      </h3>
+                      <div className="muted-sm" style={{ marginTop: 4 }}>{p.desc}</div>
+                    </div>
+                    <div className="flex-row" style={{ gap: 10 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void testProv(p.key)}
+                        disabled={Boolean(testingProvider)}
+                      >
+                        {testingProvider === p.key ? <Loader2 size={14} className="spin" /> : <Wifi size={14} />}
+                        测试连通
+                      </button>
+                      <ToggleSwitch checked={p.enabled} onChange={p.setEnabled} />
+                    </div>
+                  </div>
+                  <div className="grid-2">
+                    <div className="field">
+                      <label>API Base URL</label>
+                      <input className="input" value={p.base} onChange={(e) => p.setBase(e.target.value)} />
+                    </div>
+                    {p.keyField}
+                  </div>
+                </div>
+              ))}
+
+              <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <h3 className="card-title">自定义华语音乐扩展代理（预留）</h3>
+                <div className="field">
+                  <label>自定义服务 Base URL（可选，留空关闭）</label>
+                  <input
+                    className="input"
+                    placeholder="https://music-proxy.example.com"
+                    value={musicCustomBase}
+                    onChange={(e) => setMusicCustomBase(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
           {tab === 'scraper' && (
             <div className="page-stack">
               {/* TMDB Core Card */}
@@ -770,11 +1005,27 @@ export const SettingsPage: React.FC = () => {
               <div className="card-box" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div className="card-title-row" style={{ marginBottom: 0 }}>
                   <div>
-                    <h3 className="card-title">在线字幕聚合源</h3>
+                    <h3 className="card-title">
+                      在线字幕聚合源
+                      {subStats && (
+                        <span className="tag">
+                          搜索缓存 {subStats.searches} / 正文文件 {subStats.files}
+                        </span>
+                      )}
+                    </h3>
                     <div className="muted-sm" style={{ marginTop: 4 }}>
-                      为播放器提供多源在线字幕搜索、服务端缓存与自动 UTF-8 转码（复用上方网络代理）
+                      为播放器提供多源在线字幕搜索、磁盘 gzip 永久正文缓存与自动 UTF-8 转码（复用上方网络代理）
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={clearingSubCache}
+                    onClick={() => void handleClearSubCache()}
+                  >
+                    {clearingSubCache ? <Loader2 size={14} className="spin" /> : null}
+                    清空字幕缓存
+                  </button>
                 </div>
 
                 <div className="module-grid">
@@ -861,7 +1112,7 @@ export const SettingsPage: React.FC = () => {
                       )}
                     </h3>
                     <div className="muted-sm" style={{ marginTop: 4 }}>
-                      对接自建或远程 danmu_api 服务（兼容弹弹play v2 接口），统一提供剧集匹配、平台优选、限流采样与服务端 SQLite 弹幕缓存
+                      对接自建或远程 danmu_api 服务（兼容弹弹play v2 接口），统一提供剧集匹配、平台优选、限流采样与服务端文件化弹幕缓存（gzip 压缩）
                     </div>
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -971,14 +1222,14 @@ export const SettingsPage: React.FC = () => {
                     />
                   </div>
                   <div className="field">
-                    <label>弹幕正文缓存（小时，0 关闭）</label>
+                    <label>弹幕正文缓存（小时，-1 永久，0 关闭）</label>
                     <input
                       className="input"
                       type="number"
-                      min={0}
+                      min={-1}
                       max={720}
                       value={danmuCommentCacheHours}
-                      onChange={(e) => setDanmuCommentCacheHours(Math.min(720, Math.max(0, Number(e.target.value) || 0)))}
+                      onChange={(e) => setDanmuCommentCacheHours(e.target.value)}
                     />
                   </div>
                 </div>

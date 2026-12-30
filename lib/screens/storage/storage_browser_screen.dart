@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../../focus/focusable_wrapper.dart';
 import '../../focus/key_event_utils.dart';
 import '../../i18n/strings.g.dart';
+import '../../library/library_scan_service.dart';
 import '../../utils/platform_detector.dart';
 import '../../storage/mount_manager.dart';
 import '../../storage/oauth_drive_provider.dart';
@@ -14,6 +15,7 @@ import '../../storage/storage_path.dart';
 import '../../theme/mono_tokens.dart';
 import '../../theme/v3_surfaces.dart';
 import '../../utils/formatters.dart';
+import '../../utils/snackbar_helper.dart';
 import '../../widgets/app_icon.dart';
 import '../../widgets/desktop_top_bar.dart';
 import '../../widgets/tv_remote_hint_bar.dart';
@@ -446,6 +448,54 @@ class _StorageBrowserScreenState extends State<StorageBrowserScreen> {
     );
 
     final showInnerBack = isTv || !DesktopTopBarScope.isActive(context);
+    final normDir = StoragePath.normalize(_currentPath);
+    final probeFile = StoragePath.join(normDir, '__probe__');
+    final canScanMusicDir =
+        widget.mount.canScanOnDevice &&
+        widget.mount.hasMusicScope &&
+        (widget.mount.kind == StorageKind.local || widget.mount.isMusicFileAllowed(probeFile));
+    final canScanVideoDir =
+        widget.mount.canScanOnDevice &&
+        widget.mount.hasVideoScope &&
+        (widget.mount.kind == StorageKind.local || widget.mount.isVideoFileAllowed(probeFile));
+    final canScanHere = canScanMusicDir || canScanVideoDir;
+
+    Future<void> triggerDirScan() async {
+      final scans = context.read<LibraryScanService?>();
+      if (scans == null) return;
+      final res = await scans.scanDirectory(
+        widget.mount,
+        normDir,
+        directoryEntry: _stack.last.directory,
+      );
+      if (!mounted) return;
+      if (!res.started) {
+        showErrorSnackBar(this.context, '当前已有扫描任务正在运行或目录不在扫描范围内');
+      } else {
+        showAppSnackBar(this.context, '正在按${res.isMusic ? '音乐' : '影视'}目录扫描「$normDir」');
+      }
+    }
+
+    final scanDirButton = !canScanHere
+        ? null
+        : Tooltip(
+            message: canScanMusicDir && !canScanVideoDir ? '按音乐目录扫描此文件夹' : '按影视目录扫描此文件夹',
+            child: _maybeTvFocusable(
+              isTv: isTv,
+              borderRadius: 12,
+              semanticLabel: '扫描此目录',
+              onSelect: triggerDirScan,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(12),
+                onTap: triggerDirScan,
+                child: _BrowserIconButton(
+                  icon: Symbols.sync_rounded,
+                  colors: colors,
+                  size: isTv ? 40 : 36,
+                ),
+              ),
+            ),
+          );
 
     return Row(
       children: [
@@ -499,6 +549,10 @@ class _StorageBrowserScreenState extends State<StorageBrowserScreen> {
           padding: EdgeInsets.symmetric(horizontal: isTv ? 12 : 10, vertical: isTv ? 5 : 4),
           fontSize: isTv ? 12 : 11.5,
         ),
+        if (scanDirButton != null) ...[
+          const SizedBox(width: 10),
+          scanDirButton,
+        ],
         const SizedBox(width: 10),
         refreshButton,
       ],

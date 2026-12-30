@@ -35,6 +35,7 @@ type SearchRequest struct {
 	Season        int    `json:"season"`
 	Episode       int    `json:"episode"`
 	Provider      string `json:"provider"` // all | xunlei | assrt | subdl | opensubtitles
+	Refresh       bool   `json:"refresh,omitempty"`
 }
 
 type Candidate struct {
@@ -70,6 +71,13 @@ type DownloadRequest struct {
 	Language string `json:"language"`
 	Season   int    `json:"season"`
 	Episode  int    `json:"episode"`
+	Refresh  bool   `json:"refresh,omitempty"`
+}
+
+type CacheStats struct {
+	Searches  int64 `json:"searches"`
+	Files     int64 `json:"files"`
+	DiskBytes int64 `json:"disk_bytes"`
 }
 
 type DownloadedSubtitle struct {

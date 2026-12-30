@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"ttplay/media_library/internal/db"
 )
 
 func TestMetadataInspectSummaryAndDeferredJSON(t *testing.T) {
@@ -67,5 +69,86 @@ func TestMetadataInspectSummaryAndDeferredJSON(t *testing.T) {
 	get(season+"&lang=zh", http.StatusNotFound)
 	if err := json.Unmarshal(get(season+"&lang=en", http.StatusOK), &value); err != nil || value.Value != `{"season":2}` {
 		t.Fatal("deferred JSON did not respect the composite primary key")
+	}
+
+	const diskDanmuKey = "disk/ep?id=9"
+	const diskDanmuBody = `[{"text":"disk-hello"}]`
+	danmuFile := db.DanmakuCommentFilePath(store.DataDir(), diskDanmuKey)
+	if err := db.WriteGzipCacheFile(danmuFile, []byte(diskDanmuBody)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO danmaku_comment_cache
+		(cache_key, episode_id, comment_count, fetched_at, expires_at, payload_json)
+		VALUES (?, 'e-disk', 1, 5, 0, '')`, diskDanmuKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(get(list+"?view=summary&q=e-disk", http.StatusOK), &page); err != nil ||
+		len(page.Rows) != 1 || page.Rows[0]["payload_json"] != true {
+		t.Fatalf("disk-backed danmaku summary did not detect payload_json on disk: %+v", page.Rows)
+	}
+	if err := json.Unmarshal(get(list+"/row?column=payload_json&cache_key="+url.QueryEscape(diskDanmuKey), http.StatusOK), &value); err != nil ||
+		value.Value != diskDanmuBody {
+		t.Fatalf("disk-backed danmaku row mismatch: %q, err=%v", value.Value, err)
+	}
+	if res := doJSONReq(srv, http.MethodDelete, list+"/row", token, "127.0.0.1:2000", nil, map[string]any{"pk": map[string]string{"cache_key": diskDanmuKey}}); res.Code != http.StatusOK {
+		t.Fatalf("delete disk danmaku row: HTTP %d", res.Code)
+	}
+	if db.CacheFileExists(danmuFile) {
+		t.Fatalf("expected danmaku disk cache file %s to be deleted with row", danmuFile)
+	}
+
+	const subKey = "sub-disk-1"
+	const subBody = "1\n00:00:01,000 --> 00:00:02,000\nhello\n"
+	subFile := db.SubtitleFilePath(store.DataDir(), subKey)
+	if err := db.WriteGzipCacheFile(subFile, []byte(subBody)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO subtitle_file_cache
+		(cache_key, provider, filename, format, language, sha256, content_utf8, fetched_at, expires_at)
+		VALUES (?, 'opensubtitles', 'test.srt', 'srt', 'zh', 'deadbeef', '', 10, 0)`, subKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(get(base+"subtitle_file_cache?view=summary", http.StatusOK), &page); err != nil ||
+		len(page.Rows) != 1 || page.Rows[0]["content_utf8"] != true {
+		t.Fatalf("disk-backed subtitle summary mismatch: %+v", page.Rows)
+	}
+	if err := json.Unmarshal(get(base+"subtitle_file_cache/row?column=content_utf8&cache_key="+url.QueryEscape(subKey), http.StatusOK), &value); err != nil ||
+		value.Value != subBody {
+		t.Fatalf("disk-backed subtitle body mismatch: %q, err=%v", value.Value, err)
+	}
+
+	var tableList struct {
+		Tables []struct {
+			Name string `json:"name"`
+		} `json:"tables"`
+		DanmakuCache struct {
+			Files int64 `json:"files"`
+			Bytes int64 `json:"bytes"`
+		} `json:"danmaku_cache"`
+		SubtitleCache struct {
+			Files int64 `json:"files"`
+			Bytes int64 `json:"bytes"`
+		} `json:"subtitle_cache"`
+	}
+	if err := json.Unmarshal(get("/api/admin/metadata/tables", http.StatusOK), &tableList); err != nil {
+		t.Fatal(err)
+	}
+	seenTables := map[string]bool{}
+	for _, tbl := range tableList.Tables {
+		seenTables[tbl.Name] = true
+	}
+	for _, want := range []string{"subtitle_search_cache", "subtitle_file_cache"} {
+		if !seenTables[want] {
+			t.Fatalf("expected %q in /api/admin/metadata/tables, got %+v", want, tableList.Tables)
+		}
+	}
+	if tableList.DanmakuCache.Files != 0 || tableList.SubtitleCache.Files != 1 || tableList.SubtitleCache.Bytes <= 0 {
+		t.Fatalf("unexpected disk cache summaries: danmaku=%+v subtitle=%+v", tableList.DanmakuCache, tableList.SubtitleCache)
+	}
+	if res := doJSONReq(srv, http.MethodDelete, base+"subtitle_file_cache/row", token, "127.0.0.1:2000", nil, map[string]any{"pk": map[string]string{"cache_key": subKey}}); res.Code != http.StatusOK {
+		t.Fatalf("delete disk subtitle row: HTTP %d", res.Code)
+	}
+	if db.CacheFileExists(subFile) {
+		t.Fatalf("expected subtitle disk cache file %s to be deleted with row", subFile)
 	}
 }

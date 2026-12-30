@@ -244,7 +244,9 @@ class _MountsScreenState extends State<MountsScreen> {
       onScan: () {
         final scans = context.read<LibraryScanService>();
         final job = scans.update;
-        if (job != null && !job.isBackground) {
+        if (scans.scanningMusicMountIds.contains(mount.id)) {
+          scans.cancelMusicScan();
+        } else if (job != null && !job.isBackground) {
           if (job.mountIds.contains(mount.id)) {
             unawaited(confirmCancelLibraryUpdate(context, scans, job));
           }
@@ -347,8 +349,9 @@ class _MountCardState extends State<_MountCard> {
     final status = scans.statusOf(mount.id);
     final update = scans.update;
     final participating = update != null && !update.isBackground && update.mountIds.contains(mount.id);
-    final isScanning = participating || status.isRunning;
-    final canScan = update == null || update.isBackground || participating;
+    final isScanningMusic = scans.scanningMusicMountIds.contains(mount.id);
+    final isScanning = participating || status.isRunning || isScanningMusic;
+    final canScan = isScanningMusic || update == null || update.isBackground || participating;
     final supportsIncremental = LibraryScanService.supportsIncremental(mount);
     final tTokens = maybeTokens(context);
     final warnColor = tTokens?.warn ?? const Color(0xFFF59E0B);
@@ -775,8 +778,27 @@ class _ScanLine extends StatelessWidget {
     final scans = context.read<LibraryScanService>();
     final update = scans.update;
     final participating = update != null && !update.isBackground && update.mountIds.contains(mountId);
+    final isScanningMusic = scans.scanningMusicMountIds.contains(mountId);
     final progress = status.progress;
     final active = participating && (status.error == null || progress != null);
+    if (isScanningMusic) {
+      final mp = scans.musicScanProgress;
+      final message = mp == null ? '正在扫描音乐目录…' : '音乐扫描中 · 已发现 ${mp.filesSeen} 个文件';
+      return Row(
+        children: [
+          const SizedBox.square(dimension: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: style?.copyWith(color: theme.colorScheme.primary),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      );
+    }
     if (progress != null || active) {
       final String message;
       if (active && update.cancel.isCancelled) {

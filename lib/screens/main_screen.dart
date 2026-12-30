@@ -78,11 +78,14 @@ import 'auth/account_qr_screen.dart';
 import 'auth/device_login_screen.dart';
 import 'discover_screen.dart';
 import 'explore_screen.dart';
+import '../aggregator/aggregator_provider.dart';
+import 'aggregator/aggregator_screen.dart';
 import 'iptv/iptv_screen.dart';
 import 'libraries/library_quick_picker_sheet.dart';
 import 'libraries/libraries_screen.dart';
 import 'livetv/live_tv_screen.dart';
 import '../iptv/iptv_provider.dart';
+import 'music/music_screen.dart';
 import 'music/now_playing_screen.dart';
 import 'search_screen.dart';
 import 'downloads/downloads_screen.dart';
@@ -505,11 +508,15 @@ class _MainScreenState extends State<MainScreen>
   MultiServerProvider? _multiServerProvider;
   CatalogSourcesProvider? _catalogSourcesProvider;
   IptvProvider? _iptvProvider;
+  AggregatorProvider? _aggregatorProvider;
   ValueListenable<bool>? _showExploreTabListenable;
+  ValueListenable<bool>? _showMusicTabListenable;
   RouteObserver<PageRoute<dynamic>>? _profileRouteObserver;
   bool _lastHasLiveTv = false;
   bool _lastHasExplore = false;
   bool _lastHasIptv = false;
+  bool _lastHasAggregator = false;
+  bool _lastHasMusic = true;
   bool _usePhoneLayout = false;
 
   /// Whether a reconnection attempt is in progress
@@ -658,10 +665,18 @@ class _MainScreenState extends State<MainScreen>
     } catch (_) {
       _lastHasIptv = false;
     }
+    try {
+      _lastHasAggregator = context.read<AggregatorProvider?>()?.hasSources ?? false;
+    } catch (_) {
+      _lastHasAggregator = false;
+    }
     // Re-evaluate Explore tab visibility when the appearance toggle flips
     // mid-session; the catalog-sources listener covers source changes.
     _showExploreTabListenable = SettingsService.instanceOrNull?.listenable(SettingsService.showExploreTab);
     _showExploreTabListenable?.addListener(_handleCatalogSourcesChanged);
+    _lastHasMusic = _showMusicTabSetting;
+    _showMusicTabListenable = SettingsService.instanceOrNull?.listenable(SettingsService.showMusicTab);
+    _showMusicTabListenable?.addListener(_handleMusicTabChanged);
     _currentTab = _defaultTabForMode(_isOffline);
     _lastOnlineTabId = _isOffline ? null : NavigationTabId.discover;
     _autoSwitchedToDownloads = _isOffline && _currentTab == NavigationTabId.downloads;
@@ -1100,6 +1115,13 @@ class _MainScreenState extends State<MainScreen>
       _iptvProvider?.addListener(_handleIptvChanged);
     }
 
+    final aggregator = context.read<AggregatorProvider?>();
+    if (aggregator != _aggregatorProvider) {
+      _aggregatorProvider?.removeListener(_handleAggregatorChanged);
+      _aggregatorProvider = aggregator;
+      _aggregatorProvider?.addListener(_handleAggregatorChanged);
+    }
+
     // Wire up Companion Remote command routing on all platforms so any
     // device can receive handoffs when enableCompanionRemoteServer is enabled.
     if (!_companionRemoteSetup) {
@@ -1242,7 +1264,9 @@ class _MainScreenState extends State<MainScreen>
     _multiServerProvider?.removeListener(_handleLiveTvChanged);
     _catalogSourcesProvider?.removeListener(_handleCatalogSourcesChanged);
     _iptvProvider?.removeListener(_handleIptvChanged);
+    _aggregatorProvider?.removeListener(_handleAggregatorChanged);
     _showExploreTabListenable?.removeListener(_handleCatalogSourcesChanged);
+    _showMusicTabListenable?.removeListener(_handleMusicTabChanged);
     _lanForCompanionRemote?.removeListener(_onLanChangedForCompanionRemote);
     _lanForCompanionRemote = null;
     if (_bindingSettleListener != null) {
@@ -1445,11 +1469,13 @@ class _MainScreenState extends State<MainScreen>
         NavigationTabId.discover => PhoneLibraryScreen(key: _screenKeys[tab]),
         NavigationTabId.servers => PhoneServersScreen(key: _screenKeys[tab]),
         NavigationTabId.iptv => IptvScreen(key: _screenKeys[tab]),
+        NavigationTabId.aggregator => AggregatorScreen(key: _screenKeys[tab]),
         NavigationTabId.search => SearchScreen(key: _screenKeys[tab]),
         NavigationTabId.downloads => DownloadsScreen(key: _screenKeys[tab]),
         NavigationTabId.settings => SettingsScreen(key: _screenKeys[tab]),
         NavigationTabId.explore => ExploreScreen(key: _screenKeys[tab]),
         NavigationTabId.libraries => PhoneLibraryScreen(key: _screenKeys[tab]),
+        NavigationTabId.music => MusicScreen(key: _screenKeys[tab]),
         NavigationTabId.liveTv => LiveTvScreen(key: _screenKeys[tab]),
       };
     }
@@ -1463,9 +1489,11 @@ class _MainScreenState extends State<MainScreen>
         onLibraryOrderChanged: _onLibraryOrderChanged,
         onLibrarySelected: _handleLibrariesScreenSelected,
       ),
+      NavigationTabId.music => MusicScreen(key: _screenKeys[tab]),
       NavigationTabId.liveTv => LiveTvScreen(key: _screenKeys[tab]),
       NavigationTabId.search => SearchScreen(key: _screenKeys[tab]),
       NavigationTabId.iptv => IptvScreen(key: _screenKeys[tab]),
+      NavigationTabId.aggregator => AggregatorScreen(key: _screenKeys[tab]),
       NavigationTabId.downloads => DownloadsScreen(key: _screenKeys[tab]),
       NavigationTabId.settings => SettingsScreen(key: _screenKeys[tab]),
     };
@@ -1491,6 +1519,8 @@ class _MainScreenState extends State<MainScreen>
       hasLiveTv: _hasLiveTv,
       hasExplore: _lastHasExplore,
       hasIptv: _lastHasIptv,
+      hasAggregator: _lastHasAggregator,
+      hasMusic: _lastHasMusic,
       preferredStartup: SettingsService.instanceOrNull?.read(SettingsService.startupSection),
     );
   }
@@ -1574,6 +1604,15 @@ class _MainScreenState extends State<MainScreen>
   }
 
   bool get _showExploreTabSetting => SettingsService.instanceOrNull?.read(SettingsService.showExploreTab) ?? true;
+  bool get _showMusicTabSetting => SettingsService.instanceOrNull?.read(SettingsService.showMusicTab) ?? true;
+
+  void _handleMusicTabChanged() {
+    final hasMusic = _showMusicTabSetting;
+    if (hasMusic == _lastHasMusic) return;
+    _lastHasMusic = hasMusic;
+    _handleTabAvailabilityChanged();
+    _applyPendingStartupTab();
+  }
 
   void _handleCatalogSourcesChanged() {
     final hasExplore = (_catalogSourcesProvider?.hasAnySource ?? false) && _showExploreTabSetting;
@@ -1588,6 +1627,15 @@ class _MainScreenState extends State<MainScreen>
     final hasIptv = _iptvProvider?.hasSources ?? false;
     if (hasIptv == _lastHasIptv) return;
     _lastHasIptv = hasIptv;
+
+    _handleTabAvailabilityChanged();
+    _applyPendingStartupTab();
+  }
+
+  void _handleAggregatorChanged() {
+    final hasAggregator = _aggregatorProvider?.hasSources ?? false;
+    if (hasAggregator == _lastHasAggregator) return;
+    _lastHasAggregator = hasAggregator;
 
     _handleTabAvailabilityChanged();
     _applyPendingStartupTab();
@@ -2029,8 +2077,12 @@ class _MainScreenState extends State<MainScreen>
           }
         }
         return t.navigation.libraries;
+      case NavigationTabId.music:
+        return isZh ? '音乐' : 'Music';
       case NavigationTabId.iptv:
         return isZh ? 'IPTV 直播' : t.liveTv.live;
+      case NavigationTabId.aggregator:
+        return isZh ? '聚合源' : 'VOD Hub';
       case NavigationTabId.liveTv:
         return t.navigation.liveTv;
       case NavigationTabId.explore:
@@ -2340,6 +2392,8 @@ class _MainScreenState extends State<MainScreen>
       hasLiveTv: _hasLiveTv,
       hasExplore: _lastHasExplore,
       hasIptv: _lastHasIptv,
+      hasAggregator: _lastHasAggregator,
+      hasMusic: _lastHasMusic,
     );
   }
 
@@ -2380,7 +2434,12 @@ class _MainScreenState extends State<MainScreen>
     }
   }
 
-  static const _contentTabs = [NavigationTabId.discover, NavigationTabId.libraries, NavigationTabId.search];
+  static const _contentTabs = [
+    NavigationTabId.discover,
+    NavigationTabId.libraries,
+    NavigationTabId.music,
+    NavigationTabId.search,
+  ];
 
   /// Report the mobile navigation area's rendered extent to the mini-player
   /// inset controller after this frame: the bottom bar's height in portrait,
@@ -2529,6 +2588,7 @@ class _MainScreenState extends State<MainScreen>
                                                       ? () => unawaited(FullscreenStateManager().toggleFullscreen())
                                                       : null,
                                                   isFullscreen: FullscreenStateManager().isFullscreen,
+                                                  isMusicTab: !hasSubRoute && _currentTab == NavigationTabId.music,
                                                 );
                                               },
                                             ),
@@ -2573,6 +2633,7 @@ class _MainScreenState extends State<MainScreen>
                               child: TvRemoteHintBar(
                                 extraHint: switch (_currentTab) {
                                   NavigationTabId.iptv => '长按 / 菜单 选线路与收藏',
+                                  NavigationTabId.aggregator => '确认进入选集 · 长按收藏',
                                   NavigationTabId.search => '左键盘拼字 · → 选右侧海报',
                                   NavigationTabId.settings => '左 / 右键 切换分类与设置项',
                                   _ => null,

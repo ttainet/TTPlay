@@ -55,7 +55,46 @@ class StorageMount {
   Map<String, dynamic> get folderSelection => {
     'includes': configStringList(MountKeys.includePaths),
     'excludes': configStringList(MountKeys.excludePaths),
+    'musicIncludes': configStringList(MountKeys.musicIncludePaths),
+    if (kind == StorageKind.local) 'localContentType': localContentType,
   };
+
+  List<String> get musicIncludePaths => configStringList(MountKeys.musicIncludePaths);
+
+  String get localContentType =>
+      configString(MountKeys.localContentType) == MountContentTypes.music
+          ? MountContentTypes.music
+          : MountContentTypes.video;
+
+  bool get hasMusicScope => kind == StorageKind.local
+      ? localContentType == MountContentTypes.music
+      : musicIncludePaths.isNotEmpty;
+
+  bool get hasVideoScope {
+    if (kind == StorageKind.local) {
+      return localContentType != MountContentTypes.music;
+    }
+    final videoIncludes = configStringList(MountKeys.includePaths);
+    return videoIncludes.isNotEmpty || musicIncludePaths.isEmpty;
+  }
+
+  /// Validates that [videoPaths] and [musicPaths] do not overlap or contain
+  /// one another. Returns an error message when invalid, otherwise null.
+  static String? validateFolderOverlap(List<String> videoPaths, List<String> musicPaths) {
+    final normVideos = [for (final p in videoPaths) StoragePath.normalize(p)];
+    final normMusics = [for (final p in musicPaths) StoragePath.normalize(p)];
+    for (final v in normVideos) {
+      for (final m in normMusics) {
+        if (v == m) return '目录 $m 不能同时作为影视目录和音乐目录';
+        if (v == StoragePath.root || m == StoragePath.root) {
+          return '根目录不能与另一种媒体目录同时启用';
+        }
+        if (m.startsWith('$v/')) return '音乐目录 $m 不能在影视目录 $v 内部';
+        if (v.startsWith('$m/')) return '影视目录 $v 不能在音乐目录 $m 内部';
+      }
+    }
+    return null;
+  }
 
   bool get hasPortableCredentials =>
       kind == StorageKind.webdav ||
@@ -199,6 +238,62 @@ class StorageMount {
     }
     return false;
   }
+
+  bool _isUnderMusicInclude(String normPath) {
+    for (final raw in musicIncludePaths) {
+      final m = StoragePath.normalize(raw);
+      if (m == StoragePath.root || normPath == m || normPath.startsWith('$m/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether video scanning may descend into [dirPath].
+  bool canTraverseVideoDirectory(String dirPath) {
+    if (!hasVideoScope) return false;
+    final normDir = StoragePath.normalize(dirPath);
+    if (_isUnderMusicInclude(normDir)) return false;
+    return canTraverseDirectory(normDir);
+  }
+
+  /// Whether a video/subtitle/NFO file at [filePath] is within video scope.
+  bool isVideoFileAllowed(String filePath) {
+    if (!hasVideoScope) return false;
+    final normFile = StoragePath.normalize(filePath);
+    if (_isUnderMusicInclude(normFile)) return false;
+    return isFileAllowed(normFile);
+  }
+
+  /// Whether music scanning may descend into [dirPath].
+  bool canTraverseMusicDirectory(String dirPath) {
+    if (!hasMusicScope) return false;
+    final normDir = StoragePath.normalize(dirPath);
+    if (isExcludedPath(normDir)) return false;
+    if (kind == StorageKind.local) return true;
+    if (normDir == StoragePath.root) return true;
+    for (final raw in musicIncludePaths) {
+      final inc = StoragePath.normalize(raw);
+      if (inc == StoragePath.root || normDir == inc || normDir.startsWith('$inc/') || inc.startsWith('$normDir/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether an audio/lyric/cover file at [filePath] is within music scope.
+  bool isMusicFileAllowed(String filePath) {
+    if (!hasMusicScope) return false;
+    final normFile = StoragePath.normalize(filePath);
+    if (isExcludedPath(normFile)) return false;
+    if (kind == StorageKind.local) return true;
+    return _isUnderMusicInclude(normFile);
+  }
+}
+
+abstract final class MountContentTypes {
+  static const String video = 'video';
+  static const String music = 'music';
 }
 
 /// Config and secret keys shared between the drivers and the mount editor.
@@ -224,6 +319,8 @@ abstract final class MountKeys {
   static const String isLanOnly = 'isLanOnly';
   static const String includePaths = 'includePaths';
   static const String excludePaths = 'excludePaths';
+  static const String musicIncludePaths = 'musicIncludePaths';
+  static const String localContentType = 'localContentType';
 
   static const String username = 'username';
   static const String allowInsecureTls = 'allowInsecureTls';

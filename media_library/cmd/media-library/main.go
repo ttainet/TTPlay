@@ -27,6 +27,7 @@ import (
 
 	"ttplay/media_library/internal/library"
 	"ttplay/media_library/internal/metadata"
+	"ttplay/media_library/internal/musicmeta"
 	"ttplay/media_library/internal/platform"
 	"ttplay/media_library/internal/security"
 
@@ -167,7 +168,7 @@ func main() {
 	bgWG.Add(1)
 	go func() {
 		defer bgWG.Done()
-		runPeriodicCleanup(ctx, accSvc, platSvc, srvHandler.Sub, srvHandler.Danmu, srvHandler.Crashes)
+		runPeriodicCleanup(ctx, accSvc, platSvc, metaSvc, srvHandler.MusicMeta, srvHandler.Sub, srvHandler.Danmu, srvHandler.Crashes)
 	}()
 
 	fmt.Printf("LISTENING http://%s\n", ln.Addr().String())
@@ -199,7 +200,7 @@ func main() {
 	applog.Infof("system", "服务已关闭")
 }
 
-func runPeriodicCleanup(ctx context.Context, accSvc *account.Service, platSvc *platform.Service, subSvc *subtitles.Service, danmuSvc *danmaku.Service, crashSvc *crashes.Service) {
+func runPeriodicCleanup(ctx context.Context, accSvc *account.Service, platSvc *platform.Service, metaSvc *metadata.Service, musicMetaSvc *musicmeta.Service, subSvc *subtitles.Service, danmuSvc *danmaku.Service, crashSvc *crashes.Service) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -207,6 +208,16 @@ func runPeriodicCleanup(ctx context.Context, accSvc *account.Service, platSvc *p
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if metaSvc != nil {
+				if err := metaSvc.CleanupExpiredCache(); err != nil {
+					applog.Warnf("cleanup", "metadata cache cleanup error: %v", err)
+				}
+			}
+			if musicMetaSvc != nil {
+				if err := musicMetaSvc.CleanupExpiredCache(); err != nil {
+					applog.Warnf("cleanup", "music metadata cache cleanup error: %v", err)
+				}
+			}
 			if subSvc != nil {
 				if err := subSvc.CleanupExpiredCache(); err != nil {
 					applog.Warnf("cleanup", "subtitle cache cleanup error: %v", err)

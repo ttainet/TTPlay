@@ -25,6 +25,7 @@ import (
 	"ttplay/media_library/internal/keyring"
 	"ttplay/media_library/internal/library"
 	"ttplay/media_library/internal/metadata"
+	"ttplay/media_library/internal/musicmeta"
 	"ttplay/media_library/internal/platform"
 	"ttplay/media_library/internal/security"
 	"ttplay/media_library/internal/subtitles"
@@ -58,6 +59,7 @@ type Server struct {
 	Drive drive.Client
 	Store *db.Store
 	Meta       *metadata.Service
+	MusicMeta  *musicmeta.Service
 	Scraper    *library.Scraper
 	Hub        *events.Hub
 	Plat       *platform.Service
@@ -111,6 +113,7 @@ func NewServer(
 	var feedSvc *feed.Service
 	var subSvc *subtitles.Service
 	var danmuSvc *danmaku.Service
+	var musicMetaSvc *musicmeta.Service
 	var clientLogsSvc *clientlogs.Service
 	var crashesSvc *crashes.Service
 	if store != nil {
@@ -118,6 +121,7 @@ func NewServer(
 		feedSvc = feed.NewService(store, udSvc)
 		subSvc = subtitles.NewService(store)
 		danmuSvc = danmaku.NewService(store)
+		musicMetaSvc = musicmeta.NewService(store)
 		clientLogsSvc = clientlogs.NewService(store)
 		crashesSvc = crashes.NewService(store)
 	}
@@ -125,6 +129,7 @@ func NewServer(
 		Drive:           drive.NewClient(),
 		Store:           store,
 		Meta:            metaSvc,
+		MusicMeta:       musicMetaSvc,
 		Scraper:         scraper,
 		Hub:             hub,
 		Plat:            platSvc,
@@ -202,6 +207,25 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("GET /api/v1/danmaku/search", s.requireUserMetadataQuota(s.handleDanmakuSearch))
 	mux.HandleFunc("GET /api/v1/danmaku/bangumi/{id}", s.requireUserMetadataQuota(s.handleDanmakuBangumi))
 	mux.HandleFunc("GET /api/v1/danmaku/comments", s.requireUserMetadataQuota(s.handleDanmakuComments))
+
+	// Public & authenticated music metadata, identification, and lyrics proxy
+	mux.HandleFunc("GET /api/v1/public/music/config", s.requirePublicMetadata(s.handleMusicConfig))
+	mux.HandleFunc("GET /api/v1/public/music/search", s.requirePublicMetadata(s.handleMusicSearch))
+	mux.HandleFunc("POST /api/v1/public/music/identify-album", s.requirePublicMetadata(s.handleMusicIdentifyAlbum))
+	mux.HandleFunc("POST /api/v1/public/music/identify-track", s.requirePublicMetadata(s.handleMusicIdentifyTrack))
+	mux.HandleFunc("GET /api/v1/public/music/artist/{provider}/{id}", s.requirePublicMetadata(s.handleMusicArtist))
+	mux.HandleFunc("GET /api/v1/public/music/album/{provider}/{id}", s.requirePublicMetadata(s.handleMusicAlbum))
+	mux.HandleFunc("POST /api/v1/public/music/batch", s.requirePublicMetadata(s.handleMusicBatch))
+	mux.HandleFunc("GET /api/v1/public/music/lyrics", s.requirePublicMetadata(s.handleMusicLyrics))
+
+	mux.HandleFunc("GET /api/v1/music/config", s.requireUserMetadataQuota(s.handleMusicConfig))
+	mux.HandleFunc("GET /api/v1/music/search", s.requireUserMetadataQuota(s.handleMusicSearch))
+	mux.HandleFunc("POST /api/v1/music/identify-album", s.requireUserMetadataQuota(s.handleMusicIdentifyAlbum))
+	mux.HandleFunc("POST /api/v1/music/identify-track", s.requireUserMetadataQuota(s.handleMusicIdentifyTrack))
+	mux.HandleFunc("GET /api/v1/music/artist/{provider}/{id}", s.requireUserMetadataQuota(s.handleMusicArtist))
+	mux.HandleFunc("GET /api/v1/music/album/{provider}/{id}", s.requireUserMetadataQuota(s.handleMusicAlbum))
+	mux.HandleFunc("POST /api/v1/music/batch", s.requireUserMetadataQuota(s.handleMusicBatch))
+	mux.HandleFunc("GET /api/v1/music/lyrics", s.requireUserMetadataQuota(s.handleMusicLyrics))
 
 	// User account authentication & recovery
 	mux.HandleFunc("POST /api/v1/auth/register", s.handleUserRegister)
@@ -296,6 +320,10 @@ func (s *Server) buildMux() http.Handler {
 	mux.HandleFunc("POST /api/admin/settings/clear-cache", s.requireAdminReady(s.handleAdminClearMetaCache))
 	mux.HandleFunc("GET /api/admin/danmaku/stats", s.requireAdminReady(s.handleAdminDanmakuStats))
 	mux.HandleFunc("POST /api/admin/danmaku/clear-cache", s.requireAdminReady(s.handleAdminClearDanmakuCache))
+	mux.HandleFunc("GET /api/admin/subtitles/stats", s.requireAdminReady(s.handleAdminSubtitleStats))
+	mux.HandleFunc("POST /api/admin/subtitles/clear-cache", s.requireAdminReady(s.handleAdminClearSubtitleCache))
+	mux.HandleFunc("GET /api/admin/music/stats", s.requireAdminReady(s.handleAdminMusicStats))
+	mux.HandleFunc("POST /api/admin/music/clear-cache", s.requireAdminReady(s.handleAdminClearMusicCache))
 
 	mux.HandleFunc("GET /api/admin/metadata/tables", s.requireAdminReady(s.handleAdminListMetadataTables))
 	mux.HandleFunc("GET /api/admin/metadata/tables/{table}", s.requireAdminReady(s.handleAdminQueryMetadataTable))
@@ -732,17 +760,17 @@ func writeMappedError(w http.ResponseWriter, r *http.Request, err error) {
 		writeErrCode(w, r, http.StatusForbidden, "account_disabled", err.Error())
 	case errors.Is(err, account.ErrAccountPendingDelete):
 		writeErrCode(w, r, http.StatusForbidden, "account_pending_delete", err.Error())
-	case errors.Is(err, account.ErrForbidden), errors.Is(err, metadata.ErrDisabled):
+	case errors.Is(err, account.ErrForbidden), errors.Is(err, metadata.ErrDisabled), errors.Is(err, musicmeta.ErrDisabled):
 		writeErrCode(w, r, http.StatusForbidden, "forbidden", err.Error())
-	case errors.Is(err, account.ErrNotFound), errors.Is(err, platform.ErrNotFound), errors.Is(err, db.ErrNotFound), errors.Is(err, metadata.ErrNotFound):
+	case errors.Is(err, account.ErrNotFound), errors.Is(err, platform.ErrNotFound), errors.Is(err, db.ErrNotFound), errors.Is(err, metadata.ErrNotFound), errors.Is(err, musicmeta.ErrNotFound):
 		writeErrCode(w, r, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, account.ErrConflict), errors.Is(err, platform.ErrConflict), errors.Is(err, db.ErrConflict):
 		writeErrCode(w, r, http.StatusConflict, "conflict", err.Error())
-	case errors.Is(err, account.ErrInvalidInput), errors.Is(err, platform.ErrInvalidInput), errors.Is(err, keyring.ErrInvalidWrap), errors.Is(err, db.ErrInvalidInput), errors.Is(err, metadata.ErrInvalidInput):
+	case errors.Is(err, account.ErrInvalidInput), errors.Is(err, platform.ErrInvalidInput), errors.Is(err, keyring.ErrInvalidWrap), errors.Is(err, db.ErrInvalidInput), errors.Is(err, metadata.ErrInvalidInput), errors.Is(err, musicmeta.ErrInvalidInput):
 		writeErrCode(w, r, http.StatusBadRequest, "invalid_input", err.Error())
-	case errors.Is(err, metadata.ErrNotConfigured):
+	case errors.Is(err, metadata.ErrNotConfigured), errors.Is(err, musicmeta.ErrNotConfigured):
 		writeErrCode(w, r, http.StatusPreconditionFailed, "not_configured", err.Error())
-	case errors.Is(err, metadata.ErrUpstream):
+	case errors.Is(err, metadata.ErrUpstream), errors.Is(err, musicmeta.ErrUpstream):
 		writeErrCode(w, r, http.StatusBadGateway, "upstream_error", err.Error())
 	default:
 		writeErrCode(w, r, http.StatusInternalServerError, "internal_error", err.Error())

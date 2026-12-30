@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ttplay/media_library/internal/db"
 	"ttplay/media_library/internal/vault"
@@ -351,5 +352,127 @@ func TestCacheZeroTTLBypassAndMaxComments(t *testing.T) {
 	r2, err := svc.GetComments(context.Background(), "99", "", 0, false)
 	if err != nil || r2.Cached || hits.Load() != 2 {
 		t.Fatalf("expected cache bypass when ttl=0, r2=%+v hits=%d err=%v", r2, hits.Load(), err)
+	}
+}
+
+func TestDanmakuDiskGzipPermanentAndStaleFallback(t *testing.T) {
+	var failUpstream atomic.Bool
+	var returnEmpty atomic.Bool
+	var commentHits atomic.Int32
+	var searchHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failUpstream.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		switch {
+		case r.URL.Path == "/tok/api/v2/search/anime":
+			searchHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"animes": []map[string]any{
+					{"animeId": 10, "animeTitle": "测试番剧"},
+				},
+			})
+		case r.URL.Path == "/tok/api/v2/comment/77", r.URL.Path == "/tok/api/v2/comment/88":
+			commentHits.Add(1)
+			if returnEmpty.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{"count": 0, "comments": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"count":         2,
+				"videoDuration": 120,
+				"comments": []map[string]any{
+					{"cid": 1, "p": "1.0,1,16777215,u1", "m": "旧弹幕1"},
+					{"cid": 2, "p": "2.0,1,16777215,u1", "m": "旧弹幕2"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store := openDanmuTestStore(t, srv.URL, "tok", true)
+	svc := NewService(store)
+	now := int64(1_800_000_000_000)
+	svc.SetNowFunc(func() int64 { return now })
+	ctx := context.Background()
+
+	// 1. Fetch search & comments; comments must write disk gzip and leave SQLite payload_json empty.
+	if _, err := svc.SearchAnime(ctx, "测试", false); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := svc.GetComments(ctx, "77", "", 0, false)
+	if err != nil || r1.Count != 2 || r1.Cached {
+		t.Fatalf("unexpected r1: %+v err=%v", r1, err)
+	}
+	var inlinePayload string
+	if err := store.ReadDB().QueryRow(`SELECT payload_json FROM danmaku_comment_cache WHERE episode_id='77'`).Scan(&inlinePayload); err != nil {
+		t.Fatal(err)
+	}
+	if inlinePayload != "" {
+		t.Fatalf("expected SQLite payload_json empty when stored on disk, got len=%d", len(inlinePayload))
+	}
+	if stats := svc.CacheStats(); stats.Comments != 1 || stats.DiskBytes == 0 {
+		t.Fatalf("expected DiskBytes > 0, got %+v", stats)
+	}
+
+	// 2. Search anime falls back when soft-expired (7h > 6h TTL, within 7d retention) on upstream failure.
+	now = int64(1_800_000_000_000) + int64(7)*int64(time.Hour/time.Millisecond)
+	failUpstream.Store(true)
+	sFallback, err := svc.SearchAnime(ctx, "测试", false)
+	if err != nil || !sFallback.Cached || len(sFallback.Animes) != 1 {
+		t.Fatalf("expected stale danmaku search fallback, got %+v err=%v", sFallback, err)
+	}
+
+	// 3. Soft-expire comments after 8 days: CleanupExpiredCache prunes old search cache (>7d) but MUST NOT delete comments, and upstream failure falls back to stale disk file.
+	now = int64(1_800_000_000_000) + int64(8)*24*int64(time.Hour/time.Millisecond)
+	if err := svc.CleanupExpiredCache(); err != nil {
+		t.Fatal(err)
+	}
+	rFallback, err := svc.GetComments(ctx, "77", "", 0, false)
+	if err != nil || !rFallback.Cached || rFallback.Count != 2 || rFallback.Comments[0].Text != "旧弹幕1" {
+		t.Fatalf("expected stale disk danmaku fallback, got %+v err=%v", rFallback, err)
+	}
+
+	// 3. Upstream returning empty comments falls back to stale disk comments instead of returning 0.
+	failUpstream.Store(false)
+	returnEmpty.Store(true)
+	now = int64(1_800_000_000_000) + int64(8)*24*int64(time.Hour/time.Millisecond)
+	rEmptyFallback, err := svc.GetComments(ctx, "77", "", 0, false)
+	if err != nil || !rEmptyFallback.Cached || rEmptyFallback.Count != 2 {
+		t.Fatalf("expected fallback when upstream returns empty comments, got %+v err=%v", rEmptyFallback, err)
+	}
+
+	// 4. refresh=true error returns error while preserving existing disk file.
+	failUpstream.Store(true)
+	if _, err := svc.GetComments(ctx, "77", "", 0, true); err == nil {
+		t.Fatal("expected refresh=true to propagate upstream error")
+	}
+	if rStill, err := svc.GetComments(ctx, "77", "", 0, false); err != nil || rStill.Count != 2 {
+		t.Fatalf("expected disk cache preserved after failed refresh, got %+v err=%v", rStill, err)
+	}
+
+	// 5. DanmuCommentCacheHours = -1 stores expires_at = 0 (permanent).
+	perm := -1
+	if _, err := store.UpdateServerSettings(db.ServerSettingsUpdate{DanmuCommentCacheHours: &perm}); err != nil {
+		t.Fatal(err)
+	}
+	failUpstream.Store(false)
+	returnEmpty.Store(false)
+	if _, err := svc.GetComments(ctx, "88", "", 0, false); err != nil {
+		t.Fatal(err)
+	}
+	var exp88 int64
+	if err := store.ReadDB().QueryRow(`SELECT expires_at FROM danmaku_comment_cache WHERE episode_id='88'`).Scan(&exp88); err != nil || exp88 != 0 {
+		t.Fatalf("expected expires_at=0 for -1 permanent mode, got exp=%d err=%v", exp88, err)
+	}
+	now += int64(365) * 24 * int64(time.Hour/time.Millisecond)
+	hitsBefore := commentHits.Load()
+	r88, err := svc.GetComments(ctx, "88", "", 0, false)
+	if err != nil || !r88.Cached || commentHits.Load() != hitsBefore {
+		t.Fatalf("expected permanent danmaku hit after 365d, cached=%v hitsBefore=%d hitsAfter=%d err=%v", r88.Cached, hitsBefore, commentHits.Load(), err)
 	}
 }

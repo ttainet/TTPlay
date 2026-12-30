@@ -2,6 +2,7 @@ export type AccentTheme = 'glacier' | 'neutral' | 'ember' | 'plum';
 export type MetadataProvider = 'tmdb' | 'bangumi' | 'douban' | 'anilist' | 'imdb' | 'tvdb';
 export type SubtitleProvider = 'xunlei' | 'assrt' | 'subdl' | 'opensubtitles';
 export type DanmakuProvider = 'danmu_api';
+export type MusicProvider = 'itunes' | 'deezer' | 'mb' | 'lrclib' | 'theaudiodb' | 'lastfm';
 
 export interface BootstrapInfo {
   server_name: string;
@@ -39,6 +40,21 @@ export interface PlatformOverview {
 export interface DanmakuCacheStats {
   searches: number;
   comments: number;
+  disk_bytes?: number;
+}
+
+export interface SubtitleCacheStats {
+  searches: number;
+  files: number;
+  disk_bytes: number;
+}
+
+export interface MusicCacheStats {
+  artists: number;
+  albums: number;
+  identify: number;
+  searches: number;
+  lyrics: number;
 }
 
 export interface CacheStats {
@@ -142,6 +158,23 @@ export interface ServerSettings {
   danmu_search_cache_hours: number;
   danmu_comment_cache_hours: number;
   danmu_max_comments: number;
+  music_itunes_enabled: boolean;
+  music_itunes_api_base: string;
+  music_deezer_enabled: boolean;
+  music_deezer_api_base: string;
+  music_musicbrainz_enabled: boolean;
+  music_musicbrainz_api_base: string;
+  music_lrclib_enabled: boolean;
+  music_lrclib_api_base: string;
+  music_audiodb_enabled: boolean;
+  music_audiodb_api_base: string;
+  music_audiodb_api_key_set: boolean;
+  music_audiodb_api_key_masked?: string;
+  music_lastfm_enabled: boolean;
+  music_lastfm_api_base: string;
+  music_lastfm_api_key_set: boolean;
+  music_lastfm_api_key_masked?: string;
+  music_custom_api_base: string;
   allow_public_metadata: boolean;
   allow_fallback_metadata: boolean;
   custom_recognition_words: string;

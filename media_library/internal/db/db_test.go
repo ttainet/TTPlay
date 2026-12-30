@@ -39,9 +39,9 @@ func TestMigrationsIdempotencyAndAllTables(t *testing.T) {
 		t.Fatalf("expected library.db file: %v", err)
 	}
 	ver, err := s1.SchemaVersion()
-	if err != nil || ver != 16 {
+	if err != nil || ver != 17 {
 		_ = s1.Close()
-		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+		t.Fatalf("schema version = %d, err = %v, want 17", ver, err)
 	}
 	_ = s1.Close()
 
@@ -52,14 +52,16 @@ func TestMigrationsIdempotencyAndAllTables(t *testing.T) {
 	}
 	defer s2.Close()
 	ver2, err := s2.SchemaVersion()
-	if err != nil || ver2 != 16 {
-		t.Fatalf("schema version on reopen = %d, err = %v, want 16", ver2, err)
+	if err != nil || ver2 != 17 {
+		t.Fatalf("schema version on reopen = %d, err = %v, want 17", ver2, err)
 	}
 
 	expectedTables := []string{
 		"schema_migrations", "drive_apps", "drive_logins",
 		"platform_admins", "admin_sessions", "server_settings", "invite_codes", "audit_logs",
 		"meta_works_cache", "meta_seasons_cache", "meta_people_cache", "meta_search_cache",
+		"meta_music_artists_cache", "meta_music_albums_cache", "meta_music_identify_cache",
+		"meta_music_search_cache", "meta_music_lyrics_cache",
 		"subtitle_search_cache", "subtitle_file_cache",
 		"danmaku_search_cache", "danmaku_comment_cache",
 		"client_logs",
@@ -180,8 +182,8 @@ func TestMigrationV11ToV12(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 16 {
-		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+	if err != nil || ver != 17 {
+		t.Fatalf("schema version = %d, err = %v, want 17", ver, err)
 	}
 
 	var lastSync sql.NullInt64
@@ -258,13 +260,26 @@ func TestSettingsEncryptionAndInspectableTablesAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list inspectable tables: %v", err)
 	}
-	if len(tables) != 7 {
-		t.Fatalf("expected 7 public inspectable tables, got %d", len(tables))
+	if len(tables) != 14 {
+		t.Fatalf("expected 14 public inspectable tables, got %d", len(tables))
 	}
 	for _, tbl := range tables {
 		if tbl.Group != "cache" && tbl.Group != "link" {
 			t.Fatalf("unexpected inspectable table group: %+v", tbl)
 		}
+	}
+
+	// Danmu comment cache hours supports -1 (permanent), 0 (off), and rejects < -1.
+	negOne := -1
+	if updated, err := s.UpdateServerSettings(ServerSettingsUpdate{DanmuCommentCacheHours: &negOne}); err != nil || updated.DanmuCommentCacheHours != -1 {
+		t.Fatalf("expected danmu_comment_cache_hours=-1 to be accepted, got %+v err=%v", updated.DanmuCommentCacheHours, err)
+	}
+	if got := s.GetServerSettings(); got.DanmuCommentCacheHours != -1 {
+		t.Fatalf("expected persisted danmu_comment_cache_hours=-1, got %d", got.DanmuCommentCacheHours)
+	}
+	badNeg := -2
+	if _, err := s.UpdateServerSettings(ServerSettingsUpdate{DanmuCommentCacheHours: &badNeg}); err == nil {
+		t.Fatal("expected danmu_comment_cache_hours=-2 to be rejected")
 	}
 	for _, forbidden := range []string{"media_items", "media_files", "accounts", "sources", "source_credentials"} {
 		if _, err := s.QueryInspectableTable(t.Context(), forbidden, "", 10, 0, false); err == nil {
@@ -309,8 +324,8 @@ func TestMigrationV13ToV14(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 16 {
-		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+	if err != nil || ver != 17 {
+		t.Fatalf("schema version = %d, err = %v, want 17", ver, err)
 	}
 	var count int
 	if err := store.ReadDB().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='drive_accounts'").Scan(&count); err != nil || count != 0 {
@@ -358,8 +373,8 @@ func TestMigrationV14ToV15(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 16 {
-		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+	if err != nil || ver != 17 {
+		t.Fatalf("schema version = %d, err = %v, want 17", ver, err)
 	}
 	for _, tbl := range []string{"drive_apps", "drive_logins", "crash_events", "crash_symbols"} {
 		var count int
@@ -413,8 +428,8 @@ func TestMigrationV15ToV16(t *testing.T) {
 	defer store.Close()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 16 {
-		t.Fatalf("schema version = %d, err = %v, want 16", ver, err)
+	if err != nil || ver != 17 {
+		t.Fatalf("schema version = %d, err = %v, want 17", ver, err)
 	}
 	var keptRev int64
 	var keptKey string
@@ -428,5 +443,8 @@ func TestMigrationV15ToV16(t *testing.T) {
 	newRev, err := res.LastInsertId()
 	if err != nil || newRev <= 5 {
 		t.Fatalf("expected new revision > 5, got %d err=%v", newRev, err)
+	}
+	if _, err := store.DB().Exec(`INSERT INTO account_library_records(account_id,kind,entity_key,digest,source_count,ciphertext,deleted) VALUES ('acc-1','music','m1','d3',1,'cipher3',0)`); err != nil {
+		t.Fatalf("insert music after migration failed: %v", err)
 	}
 }

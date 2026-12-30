@@ -290,7 +290,8 @@ extension _VideoPlayerReloadMethods on VideoPlayerScreenState {
         final matchedRequestedVersion = effectiveMediaSourceId != null
             ? _requestedMediaSourceId == effectiveMediaSourceId
             : _effectiveSelectedMediaIndex == effectiveMediaIndex;
-        if (isVersionChange &&
+        if (!widget.isStandaloneVod &&
+            isVersionChange &&
             mounted &&
             _currentMetadata.globalKey == versionItem.globalKey &&
             matchedRequestedVersion) {
@@ -709,25 +710,28 @@ extension _VideoPlayerReloadMethods on VideoPlayerScreenState {
         final playbackResolver = PlaybackSourceResolver(serverManager: serverManager, database: database);
         await stoppedProgressFuture;
         if (!isCurrentReload()) return MediaReloadOutcome.superseded;
-        final playbackContext = await playbackResolver.resolve(
-          PlaybackInitializationOptions(
-            metadata: metadata,
-            selectedMediaIndex: targetMediaIndex,
-            selectedMediaSourceId: selectedMediaSourceId,
-            preferredVersionSignature: preferredVersionSignature,
-            qualityPreset: targetQualityPreset,
-            streamQuality: targetStreamQuality,
-            selectedAudioStreamId: targetAudioStreamId,
-            preferredAudioTrack: initializationAudioTrack,
-            preferredSubtitleTrack: initializationSubtitleTrack,
-            sessionIdentifier: _playbackSessionIdentifier,
-            transcodeSessionId: _playbackTranscodeSessionId,
-            startPosition: openResumePosition,
-            forceTranscode: targetForceTranscode,
-          ),
-          offlineLibraryMode: _offlineLibraryMode,
-          downloadOutranksQuality: downloadOutranksQuality,
+        final reloadOptions = PlaybackInitializationOptions(
+          metadata: metadata,
+          selectedMediaIndex: targetMediaIndex,
+          selectedMediaSourceId: selectedMediaSourceId,
+          preferredVersionSignature: preferredVersionSignature,
+          qualityPreset: targetQualityPreset,
+          streamQuality: targetStreamQuality,
+          selectedAudioStreamId: targetAudioStreamId,
+          preferredAudioTrack: initializationAudioTrack,
+          preferredSubtitleTrack: initializationSubtitleTrack,
+          sessionIdentifier: _playbackSessionIdentifier,
+          transcodeSessionId: _playbackTranscodeSessionId,
+          startPosition: openResumePosition,
+          forceTranscode: targetForceTranscode,
         );
+        final playbackContext = widget.isStandaloneVod
+            ? await widget.vod!.resolvePlayback(reloadOptions)
+            : await playbackResolver.resolve(
+                reloadOptions,
+                offlineLibraryMode: _offlineLibraryMode,
+                downloadOutranksQuality: downloadOutranksQuality,
+              );
         if (!isCurrentReload()) return MediaReloadOutcome.superseded;
         final result = playbackContext.result;
         final mediaClient = playbackContext.reportingClient;

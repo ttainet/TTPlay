@@ -15,6 +15,7 @@ import (
 	"ttplay/media_library/internal/applog"
 	"ttplay/media_library/internal/danmaku"
 	"ttplay/media_library/internal/metadata"
+	"ttplay/media_library/internal/musicmeta"
 	"ttplay/media_library/internal/security"
 	"ttplay/media_library/internal/subtitles"
 	"ttplay/media_library/web"
@@ -162,6 +163,28 @@ func (s *Server) handleAdminTestProvider(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+	if musicmeta.IsKnownProvider(req.Provider) {
+		if s.MusicMeta == nil {
+			writeErrCode(w, r, http.StatusServiceUnavailable, "unavailable", "music metadata service unavailable")
+			return
+		}
+		latencyMs, msg, err := s.MusicMeta.TestProviderConnection(r.Context(), req.Provider, musicmeta.ProviderTestOverrides{
+			APIKey:        req.APIKey,
+			APIBase:       req.APIBase,
+			MetadataProxy: req.MetadataProxy,
+		})
+		if err != nil {
+			writeMusicMetaError(w, r, err)
+			return
+		}
+		writeJSON(w, r, http.StatusOK, map[string]any{
+			"code":       0,
+			"ok":         true,
+			"latency_ms": latencyMs,
+			"message":    msg,
+		})
+		return
+	}
 	latencyMs, msg, err := s.Meta.TestProviderConnection(r.Context(), req.Provider, metadata.ProviderTestOverrides{
 		APIKey:        req.APIKey,
 		Pin:           req.Pin,
@@ -219,10 +242,13 @@ func (s *Server) handleAdminListMetadataTables(w http.ResponseWriter, r *http.Re
 		writeMappedError(w, r, err)
 		return
 	}
+	diskCaches := s.Store.DiskCacheSummaries()
 	writeJSON(w, r, http.StatusOK, map[string]any{
-		"code":        0,
-		"tables":      tables,
-		"image_cache": imgCache,
+		"code":           0,
+		"tables":         tables,
+		"image_cache":    imgCache,
+		"danmaku_cache":  diskCaches.Danmaku,
+		"subtitle_cache": diskCaches.Subtitle,
 	})
 }
 
@@ -369,6 +395,41 @@ func (s *Server) handleAdminDownloadSystemLogs(w http.ResponseWriter, r *http.Re
 	}
 }
 
+func staticCacheControl(clean string) string {
+	if strings.HasPrefix(clean, "assets/") {
+		return "public, max-age=31536000, immutable"
+	}
+	if strings.HasPrefix(clean, "landing/") {
+		return "public, max-age=86400, stale-while-revalidate=604800"
+	}
+	if clean == "robots.txt" || clean == "sitemap.xml" {
+		return "public, max-age=3600"
+	}
+	switch strings.ToLower(path.Ext(clean)) {
+	case ".webp", ".png", ".jpg", ".jpeg", ".ico", ".svg", ".woff2", ".webmanifest":
+		return "public, max-age=86400, stale-while-revalidate=604800"
+	default:
+		return "no-cache"
+	}
+}
+
+func etagMatches(ifNoneMatch string, etag string) bool {
+	if strings.TrimSpace(ifNoneMatch) == "" {
+		return false
+	}
+	normTarget := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		candidate := strings.TrimSpace(part)
+		if candidate == "*" || candidate == etag {
+			return true
+		}
+		if strings.TrimPrefix(candidate, "W/") == normTarget {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleWebSPA(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/") {
 		writeErrCode(w, r, http.StatusNotFound, "not_found", "API route not found")
@@ -392,6 +453,16 @@ func (s *Server) handleWebSPA(w http.ResponseWriter, r *http.Request) {
 		if err != nil || info.IsDir() {
 			return false
 		}
+		etag := fmt.Sprintf(`W/"%x-%x"`, info.ModTime().UnixNano(), info.Size())
+		if cacheControl != "" {
+			w.Header().Set("Cache-Control", cacheControl)
+		}
+		w.Header().Set("ETag", etag)
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return true
+		}
+
 		data, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			return false
@@ -401,28 +472,24 @@ func (s *Server) handleWebSPA(w http.ResponseWriter, r *http.Request) {
 			ct = http.DetectContentType(data)
 		}
 		w.Header().Set("Content-Type", ct)
-		if cacheControl != "" {
-			w.Header().Set("Cache-Control", cacheControl)
-		}
+
+		payload := data
 		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && isCompressibleStatic(ct) && len(data) > 512 {
 			if gz := gzipStaticCached(name, info.ModTime().UnixNano(), data); len(gz) > 0 {
 				w.Header().Set("Content-Encoding", "gzip")
 				w.Header().Add("Vary", "Accept-Encoding")
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(gz)
-				return true
+				payload = gz
 			}
 		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(payload)
+		}
 		return true
 	}
 
-	cacheCtrl := "no-cache"
-	if strings.HasPrefix(clean, "assets/") {
-		cacheCtrl = "public, max-age=31536000, immutable"
-	}
-	if serveFile(clean, cacheCtrl) {
+	if serveFile(clean, staticCacheControl(clean)) {
 		return
 	}
 	if strings.HasPrefix(clean, "assets/") || path.Ext(clean) != "" {

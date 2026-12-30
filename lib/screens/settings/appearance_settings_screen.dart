@@ -141,6 +141,14 @@ class AppearanceSettingsScreen extends StatelessWidget {
         SettingsGroup(
           title: t.settings.navigation,
           children: [
+            SettingSwitchTile(
+              pref: SettingsService.showMusicTab,
+              icon: Symbols.library_music_rounded,
+              title: LocaleSettings.currentLocale.languageCode == 'zh' ? '显示音乐页签' : 'Show Music tab',
+              subtitle: LocaleSettings.currentLocale.languageCode == 'zh'
+                  ? '在导航栏中显示独立“音乐”入口'
+                  : 'Show the standalone Music entry in the navigation bar',
+            ),
             if (hasExplore)
               SettingSwitchTile(
                 pref: SettingsService.showExploreTab,

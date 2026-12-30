@@ -79,6 +79,14 @@ func (s *Service) isAllowedImageHost(host, tmdbImageBase string) bool {
 		"media-amazon.com",
 		"imdb.com",
 		"thetvdb.com",
+		"mzstatic.com",
+		"dzcdn.net",
+		"coverartarchive.org",
+		"archive.org",
+		"theaudiodb.com",
+		"assets.fanart.tv",
+		"music.126.net",
+		"y.gtimg.cn",
 	}
 	if u, err := url.Parse(tmdbImageBase); err == nil && u.Hostname() != "" {
 		allowed = append(allowed, strings.ToLower(u.Hostname()))
@@ -282,7 +290,7 @@ func trimArtworkPtr(p *string) string {
 }
 
 func maxAgeForTTL(ttlMs int64) int {
-	if ttlMs <= metaShortTTLMs {
+	if ttlMs > 0 && ttlMs <= metaShortTTLMs {
 		return 24 * 60 * 60
 	}
 	return 7 * 24 * 60 * 60

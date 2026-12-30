@@ -140,10 +140,38 @@ Future<void> ensureSharedScanStateSchema(AppDatabase db) async {
   }
 }
 
+Future<void> ensureMusicLibrarySchema(AppDatabase db) async {
+  for (final sql in const [
+    '''CREATE TABLE IF NOT EXISTS main.library_music_extras (
+        item_id INTEGER PRIMARY KEY REFERENCES library_catalog_entries(id) ON DELETE CASCADE,
+        album_type TEXT,
+        track_artist TEXT,
+        isrc TEXT,
+        mbid TEXT,
+        itunes_id TEXT,
+        deezer_id TEXT,
+        embedded_cover_path TEXT,
+        lyrics_json TEXT,
+        lyrics_fetched_at INTEGER,
+        extra_json TEXT)''',
+    '''CREATE TABLE IF NOT EXISTS main.music_scan_states (
+        mount_id TEXT PRIMARY KEY REFERENCES mounts(id) ON DELETE CASCADE,
+        scan_id INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'idle',
+        pending TEXT,
+        started_at INTEGER,
+        finished_at INTEGER,
+        last_error TEXT)''',
+  ]) {
+    await db.customStatement(sql);
+  }
+}
+
 /// A TEMP object can refer to tables in both database files. Install the
 /// projection and referential actions on every writer, including after reopen.
 Future<void> installScanRelations(AppDatabase db) async {
   await ensureSharedScanStateSchema(db);
+  await ensureMusicLibrarySchema(db);
   await _installScanForeignKeys(db);
   // The numeric handle is used in existing offline documents. Reserve it in
   // main and reclaim it only for the same source after a cache rebuild.

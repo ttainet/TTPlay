@@ -24,6 +24,7 @@ import '../../storage/storage_mount.dart';
 import '../../storage/storage_path.dart';
 import '../../ttplay/ttplay_session_binder.dart';
 import '../../utils/platform_detector.dart';
+import '../../utils/snackbar_helper.dart';
 import '../../widgets/app_icon.dart';
 import '../../widgets/desktop_top_bar.dart';
 import '../../widgets/focusable_list_tile.dart';
@@ -80,6 +81,8 @@ class _MountEditScreenState extends State<MountEditScreen> {
 
   /// Scan root subfolders stored in `MountKeys.includePaths`.
   late List<String> _selectedDirs;
+  late List<String> _selectedMusicDirs;
+  late String _localContentType;
   late QuarkMode _quarkMode;
   String? _verifiedCookie, _verifiedUid;
   StorageMount? _initialQuarkMount;
@@ -143,6 +146,11 @@ class _MountEditScreenState extends State<MountEditScreen> {
       for (final p in initialIncludes)
         if (p != StoragePath.root) p,
     ];
+    _selectedMusicDirs = [
+      for (final p in mount?.musicIncludePaths ?? const <String>[])
+        if (StoragePath.normalize(p) != StoragePath.root) StoragePath.normalize(p),
+    ];
+    _localContentType = mount?.localContentType ?? MountContentTypes.video;
     _includePaths = TextEditingController(text: _selectedDirs.join('\n'));
     _excludePaths = TextEditingController(text: mount?.configStringList(MountKeys.excludePaths).join('\n') ?? '');
     _host = TextEditingController(text: mount?.configString(MountKeys.host) ?? '');
@@ -237,15 +245,24 @@ class _MountEditScreenState extends State<MountEditScreen> {
   StorageMount _buildMount(StorageKind kind) {
     final fallbacks = _parseFallbackAddresses(_fallbackUrls.text);
     final includes = _parsePaths(_includePaths.text);
+    final musicIncludes = [
+      for (final p in _selectedMusicDirs)
+        if (p.trim().isNotEmpty && StoragePath.normalize(p) != StoragePath.root) StoragePath.normalize(p),
+    ];
     final excludes = _parsePaths(_excludePaths.text);
     final filterConfig = <String, Object?>{
       if (includes.isNotEmpty) MountKeys.includePaths: includes,
+      if (musicIncludes.isNotEmpty) MountKeys.musicIncludePaths: musicIncludes,
       if (excludes.isNotEmpty) MountKeys.excludePaths: excludes,
     };
     final (Map<String, Object?> config, Map<String, String> secrets) = switch (kind) {
       StorageKind.oauthDrive => throw StateError("OAuthDriveForm owns this mount"),
       StorageKind.local => (
-        {MountKeys.rootPath: _rootPath.text.trim(), MountKeys.autoIncrementalScan: _autoIncrementalScan},
+        {
+          MountKeys.rootPath: _rootPath.text.trim(),
+          MountKeys.localContentType: _localContentType,
+          MountKeys.autoIncrementalScan: _localContentType == MountContentTypes.music ? false : _autoIncrementalScan,
+        },
         const <String, String>{},
       ),
       StorageKind.webdav => (
@@ -333,6 +350,13 @@ class _MountEditScreenState extends State<MountEditScreen> {
       return;
     }
     if (_saving || !(_formKey.currentState?.validate() ?? false)) return;
+    if (kind != StorageKind.local) {
+      final overlapError = StorageMount.validateFolderOverlap(_parsePaths(_includePaths.text), _selectedMusicDirs);
+      if (overlapError != null) {
+        setState(() => _error = overlapError);
+        return;
+      }
+    }
     if (kind == StorageKind.quark) {
       final cookie = _cookie.text.trim();
       if (cookie.isEmpty) {
@@ -570,7 +594,7 @@ class _MountEditScreenState extends State<MountEditScreen> {
     });
   }
 
-  Future<void> _addScanFolder(StorageKind kind) async {
+  Future<void> _addScanFolder(StorageKind kind, {bool isMusic = false}) async {
     StorageDriver driver;
     switch (kind) {
       case StorageKind.quark:
@@ -612,12 +636,34 @@ class _MountEditScreenState extends State<MountEditScreen> {
       final picked = await showStorageFolderPicker(context, driver: driver);
       if (picked == null || !mounted) return;
       final norm = StoragePath.normalize(picked.path);
-      setState(() {
+      if (isMusic) {
         if (norm == StoragePath.root) {
-          _selectedDirs = [];
-        } else if (!_selectedDirs.contains(norm)) {
-          _selectedDirs = [..._selectedDirs, norm];
+          setState(() => _error = '音乐目录请选择具体的子文件夹（不支持根目录）');
+          return;
         }
+        final candidateMusic = _selectedMusicDirs.contains(norm) ? _selectedMusicDirs : [..._selectedMusicDirs, norm];
+        final overlap = StorageMount.validateFolderOverlap(_selectedDirs, candidateMusic);
+        if (overlap != null) {
+          setState(() => _error = overlap);
+          return;
+        }
+        setState(() {
+          _selectedMusicDirs = candidateMusic;
+          _error = null;
+          _deviceLimitDetail = null;
+        });
+        return;
+      }
+      final candidateVideo = norm == StoragePath.root
+          ? <String>[]
+          : (_selectedDirs.contains(norm) ? _selectedDirs : [..._selectedDirs, norm]);
+      final overlap = StorageMount.validateFolderOverlap(candidateVideo, _selectedMusicDirs);
+      if (overlap != null) {
+        setState(() => _error = overlap);
+        return;
+      }
+      setState(() {
+        _selectedDirs = candidateVideo;
         _includePaths.text = _selectedDirs.join('\n');
         _error = null;
         _deviceLimitDetail = null;
@@ -637,14 +683,61 @@ class _MountEditScreenState extends State<MountEditScreen> {
     });
   }
 
-  Widget _scanFoldersTile(StorageKind kind) => MountFoldersCard(
-    title: t.storage.mountFolder,
-    emptyText: t.storage.allFolders,
-    paths: _selectedDirs,
-    addLabel: t.storage.addScanFolder,
-    onAdd: _saving ? null : () => _addScanFolder(kind),
-    onRemove: _saving ? null : _removeScanFolder,
-  );
+  void _removeMusicFolder(String path) {
+    setState(() {
+      _selectedMusicDirs = [
+        for (final dir in _selectedMusicDirs)
+          if (dir != path) dir,
+      ];
+    });
+  }
+
+  Future<void> _scanFolderNow(String path, {required bool isMusic}) async {
+    final saved = widget.mount;
+    if (saved == null || !saved.canScanOnDevice) return;
+    final configured = isMusic ? saved.musicIncludePaths : saved.configStringList(MountKeys.includePaths);
+    if (!configured.contains(path)) {
+      showAppSnackBar(context, '请先保存挂载配置后再扫描此目录');
+      return;
+    }
+    final scans = context.read<LibraryScanService>();
+    final res = await scans.scanDirectory(saved, path, isMusic: isMusic);
+    if (!mounted) return;
+    if (!res.started) {
+      showErrorSnackBar(context, '当前已有扫描任务正在运行或目录不可扫描');
+    } else {
+      showAppSnackBar(context, '正在按${isMusic ? '音乐' : '影视'}目录扫描「$path」');
+    }
+  }
+
+  Widget _scanFoldersTile(StorageKind kind) {
+    final canScanSaved = widget.mount != null && widget.mount!.canScanOnDevice && !_saving;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        MountFoldersCard(
+          title: '影视目录',
+          emptyText: _selectedMusicDirs.isEmpty ? t.storage.allFolders : '未启用影视扫描（仅扫描音乐目录）',
+          paths: _selectedDirs,
+          addLabel: '添加影视目录',
+          onAdd: _saving ? null : () => _addScanFolder(kind),
+          onRemove: _saving ? null : _removeScanFolder,
+          onScanDir: canScanSaved ? (path) => unawaited(_scanFolderNow(path, isMusic: false)) : null,
+        ),
+        const SizedBox(height: _fieldGap),
+        MountFoldersCard(
+          title: '音乐目录（仅手动全量扫描，不参与自动增量）',
+          emptyText: '未添加音乐目录',
+          paths: _selectedMusicDirs,
+          addLabel: '添加音乐目录',
+          icon: Symbols.library_music_rounded,
+          onAdd: _saving ? null : () => _addScanFolder(kind, isMusic: true),
+          onRemove: _saving ? null : _removeMusicFolder,
+          onScanDir: canScanSaved ? (path) => unawaited(_scanFolderNow(path, isMusic: true)) : null,
+        ),
+      ],
+    );
+  }
 
   static String? _required(String? value) => (value == null || value.trim().isEmpty) ? t.storage.required : null;
 
@@ -686,6 +779,15 @@ class _MountEditScreenState extends State<MountEditScreen> {
       case StorageKind.local:
         final canBrowse = Platform.isWindows || Platform.isMacOS || Platform.isLinux;
         return [
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: MountContentTypes.video, icon: AppIcon(Symbols.movie_rounded, size: 18), label: Text('影视目录')),
+              ButtonSegment(value: MountContentTypes.music, icon: AppIcon(Symbols.library_music_rounded, size: 18), label: Text('音乐目录')),
+            ],
+            selected: {_localContentType},
+            onSelectionChanged: _saving ? null : (sel) => setState(() => _localContentType = sel.first),
+          ),
+          const SizedBox(height: _fieldGap),
           FocusableTextFormField(
             tvTextInputAutoOpenBehavior: TvTextInputAutoOpenBehavior.never,
             controller: _rootPath,
@@ -702,14 +804,19 @@ class _MountEditScreenState extends State<MountEditScreen> {
             ),
             validator: _required,
           ),
-          const SizedBox(height: 8),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('自动增量扫描'),
-            subtitle: const Text('仅在完成至少一次手动扫描后自动增量检查变更'),
-            value: _autoIncrementalScan,
-            onChanged: _saving ? null : (v) => setState(() => _autoIncrementalScan = v),
-          ),
+          if (_localContentType != MountContentTypes.music) ...[
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('自动增量扫描'),
+              subtitle: const Text('仅在完成至少一次手动扫描后自动增量检查影视变更'),
+              value: _autoIncrementalScan,
+              onChanged: _saving ? null : (v) => setState(() => _autoIncrementalScan = v),
+            ),
+          ] else ...[
+            const SizedBox(height: 8),
+            const Text('音乐目录仅支持在「音乐」页签或存储源中手动执行全量扫描', style: TextStyle(fontSize: 12)),
+          ],
         ];
       case StorageKind.webdav:
         return [
@@ -877,8 +984,12 @@ class _MountEditScreenState extends State<MountEditScreen> {
             child: FocusableSwitchListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
               dense: false,
-              title: const Text('自动增量扫描'),
-              subtitle: const Text('完成首次扫描后定时检查夸克文件变更。关闭后仍可从首页手动刷新。'),
+              title: const Text('自动增量扫描（仅影视目录）'),
+              subtitle: Text(
+                _selectedDirs.isEmpty && _selectedMusicDirs.isNotEmpty
+                    ? '当前未配置影视目录，增量扫描不会检查音乐目录。'
+                    : '完成首次扫描后定时检查夸克影视文件变更。音乐目录仅支持全量扫描。',
+              ),
               value: _autoIncrementalScan,
               onChanged: _saving ? null : (value) => setState(() => _autoIncrementalScan = value),
             ),

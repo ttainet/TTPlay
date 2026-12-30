@@ -134,6 +134,7 @@ class LibraryScanner {
     bool restart = false,
     void Function()? onPendingVideosAdded,
   }) async {
+    if (!mount.hasVideoScope) return const ScanResult(videos: 0, cancelled: false);
     final quark = driver is QuarkStorageDriver && driver.supportsIncremental ? driver : null;
     int? watermark;
     if (quark != null) {
@@ -179,11 +180,11 @@ class LibraryScanner {
         }
 
         for (final entry in entries) {
-          if (entry.isDirectory && !_isSkippedFolder(entry.name) && mount.canTraverseDirectory(entry.path)) {
+          if (entry.isDirectory && !_isSkippedFolder(entry.name) && mount.canTraverseVideoDirectory(entry.path)) {
             queue.add(entry);
           }
         }
-        final files = entries.where((e) => !e.isDirectory && mount.isFileAllowed(e.path)).toList();
+        final files = entries.where((e) => !e.isDirectory && mount.isVideoFileAllowed(e.path)).toList();
         final recorded = await _recordDirectory(mount, directory.path, files, run.scanId);
         videos += recorded.videos;
         if (recorded.addedPending) onPendingVideosAdded?.call();
@@ -238,6 +239,7 @@ class LibraryScanner {
     required ScanCancelToken cancel,
     void Function(ScanProgress progress)? onProgress,
   }) async {
+    if (!mount.hasVideoScope) return const ScanResult(videos: 0, cancelled: false);
     final state = await _state(mount.id);
     final watermark = _watermark(state, driver.rootFolderId);
     if (watermark == null) throw const StorageException(StorageErrorKind.other, 'Quark: full scan required');
@@ -283,7 +285,7 @@ class LibraryScanner {
             known.modifiedAt == row.updatedAt &&
             StoragePath.name(known.path) == row.entry.name &&
             (row.entry.size == null || known.size == row.entry.size) &&
-            mount.isFileAllowed(known.path)) {
+            mount.isVideoFileAllowed(known.path)) {
           continue;
         }
         if (known == null) {
@@ -292,7 +294,7 @@ class LibraryScanner {
               knownCloud.mtime == row.updatedAt &&
               StoragePath.name(knownCloud.path) == row.entry.name &&
               (row.entry.size == null || knownCloud.size == row.entry.size) &&
-              mount.isFileAllowed(knownCloud.path)) {
+              mount.isVideoFileAllowed(knownCloud.path)) {
             continue;
           }
         }
@@ -315,7 +317,7 @@ class LibraryScanner {
           : paths[row.parentId] = await _quarkFolderPath(driver, row.parentId);
       if (parent == null) continue;
       final path = StoragePath.join(parent, row.entry.name);
-      if (!mount.isFileAllowed(path) || directories.containsKey(row.parentId)) continue;
+      if (!mount.isVideoFileAllowed(path) || directories.containsKey(row.parentId)) continue;
       final existing = await _fileAt(mount.id, path);
       if (existing == null) {
         final knownCloud = knownCloudByRemoteId[row.entry.id];
@@ -337,7 +339,7 @@ class LibraryScanner {
       if (cancel.isCancelled) return _cancelled;
       final folder = StorageEntry(id: id, path: path, name: StoragePath.name(path), isDirectory: true);
       final entries = await driver.list(path, parent: folder);
-      listings[path] = entries.where((entry) => !entry.isDirectory && mount.isFileAllowed(entry.path)).toList();
+      listings[path] = entries.where((entry) => !entry.isDirectory && mount.isVideoFileAllowed(entry.path)).toList();
       onProgress?.call(ScanProgress(directoriesDone: listings.length, filesSeen: changed.length, currentPath: path));
     }
 
@@ -458,10 +460,10 @@ class LibraryScanner {
   /// files are newly observed or have changed.
   Future<bool> refreshSingleDirectory(StorageMount mount, StorageDriver driver, String directory) async {
     final dir = StoragePath.normalize(directory);
-    if (!mount.canTraverseDirectory(dir)) return false;
+    if (!mount.canTraverseVideoDirectory(dir)) return false;
 
     final entries = await driver.list(dir);
-    final files = entries.where((e) => !e.isDirectory && mount.isFileAllowed(e.path)).toList();
+    final files = entries.where((e) => !e.isDirectory && mount.isVideoFileAllowed(e.path)).toList();
     final trackedRemote = <(String, int?, int?, String?)>{
       for (final f in files)
         if (_isVideo(f.name) ||
@@ -490,6 +492,65 @@ class LibraryScanner {
       await _repo.initializeSourceAddedTimes(mount.id, scanId: scanId);
     });
     return true;
+  }
+
+  /// Scans a video subtree rooted at [directory] recursively without altering
+  /// full-scan queues or Quark incremental watermarks.
+  Future<ScanResult> scanSubtree(
+    StorageMount mount,
+    StorageDriver driver,
+    String directory, {
+    StorageEntry? directoryEntry,
+    ScanCancelToken? cancel,
+    void Function(ScanProgress progress)? onProgress,
+    void Function()? onPendingVideosAdded,
+  }) async {
+    final targetDir = StoragePath.normalize(directory);
+    if (!mount.hasVideoScope || !mount.canTraverseVideoDirectory(targetDir)) {
+      return const ScanResult(videos: 0, cancelled: false);
+    }
+
+    final state = await _state(mount.id);
+    final scanId = state?.scanId ?? 1;
+    final queue = <StorageEntry>[
+      directoryEntry ?? StorageEntry(path: targetDir, name: StoragePath.name(targetDir), isDirectory: true),
+    ];
+    var directoriesDone = 0;
+    var filesSeen = 0;
+    var videos = 0;
+
+    while (queue.isNotEmpty) {
+      if (cancel?.isCancelled ?? false) {
+        return ScanResult(videos: videos, cancelled: true, scanId: scanId);
+      }
+      final dir = queue.removeLast();
+      onProgress?.call(
+        ScanProgress(directoriesDone: directoriesDone, filesSeen: filesSeen, currentPath: dir.path),
+      );
+      final List<StorageEntry> entries;
+      try {
+        entries = await driver.list(dir.path, parent: dir.id == null ? null : dir);
+      } on StorageException catch (e) {
+        if (e.kind == StorageErrorKind.notFound && dir.path != StoragePath.root) {
+          continue;
+        }
+        rethrow;
+      }
+      for (final entry in entries) {
+        if (entry.isDirectory && !_isSkippedFolder(entry.name) && mount.canTraverseVideoDirectory(entry.path)) {
+          queue.add(entry);
+        }
+      }
+      final files = entries.where((e) => !e.isDirectory && mount.isVideoFileAllowed(e.path)).toList();
+      final recorded = await _recordDirectory(mount, dir.path, files, scanId);
+      videos += recorded.videos;
+      if (recorded.addedPending) onPendingVideosAdded?.call();
+      filesSeen += files.length;
+      directoriesDone++;
+    }
+
+    await _repo.initializeSourceAddedTimes(mount.id, scanId: scanId);
+    return ScanResult(videos: videos, cancelled: false, scanId: scanId);
   }
 
   Future<List<LibraryFileRow>> _directFilesIn(String mountId, String dir) async {

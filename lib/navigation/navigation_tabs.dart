@@ -6,7 +6,7 @@ import '../i18n/strings.g.dart';
 import '../utils/platform_detector.dart';
 
 /// Navigation tab identifiers
-enum NavigationTabId { discover, servers, explore, libraries, liveTv, search, iptv, downloads, settings }
+enum NavigationTabId { discover, servers, explore, libraries, music, liveTv, search, iptv, aggregator, downloads, settings }
 
 /// Represents a navigation tab with its configuration
 class NavigationTab {
@@ -46,12 +46,16 @@ class NavigationTab {
     bool hasLiveTv = false,
     bool hasExplore = false,
     bool hasIptv = false,
+    bool hasAggregator = false,
+    bool hasMusic = true,
   }) {
     return allNavigationTabs.where((tab) {
       if (isOffline && tab.onlineOnly) return false;
+      if (tab.id == NavigationTabId.music && !hasMusic) return false;
       if (tab.id == NavigationTabId.liveTv && !hasLiveTv) return false;
       if (tab.id == NavigationTabId.explore && !hasExplore) return false;
       if (tab.id == NavigationTabId.iptv && !hasIptv) return false;
+      if (tab.id == NavigationTabId.aggregator && !hasAggregator) return false;
       if (tab.id == NavigationTabId.downloads && !PlatformDetector.supportsDownloads()) return false;
       return true;
     }).toList();
@@ -107,9 +111,18 @@ class NavigationTab {
     required bool hasLiveTv,
     bool hasExplore = false,
     bool hasIptv = false,
+    bool hasAggregator = false,
+    bool hasMusic = true,
     required NavigationTabId? preferredStartup,
   }) {
-    final tabs = getVisibleTabs(isOffline: isOffline, hasLiveTv: hasLiveTv, hasExplore: hasExplore, hasIptv: hasIptv);
+    final tabs = getVisibleTabs(
+      isOffline: isOffline,
+      hasLiveTv: hasLiveTv,
+      hasExplore: hasExplore,
+      hasIptv: hasIptv,
+      hasAggregator: hasAggregator,
+      hasMusic: hasMusic,
+    );
     if (isOffline && tabs.any((t) => t.id == NavigationTabId.downloads)) {
       return NavigationTabId.downloads;
     }
@@ -126,9 +139,11 @@ class NavigationTab {
 const startupSectionTabs = [
   NavigationTabId.discover,
   NavigationTabId.libraries,
+  NavigationTabId.music,
   NavigationTabId.liveTv,
   NavigationTabId.explore,
   NavigationTabId.iptv,
+  NavigationTabId.aggregator,
   NavigationTabId.search,
 ];
 
@@ -137,8 +152,10 @@ String _getHomeLabel() => t.common.home;
 String _getServersLabel() => LocaleSettings.currentLocale.languageCode == 'zh' ? '服务器' : 'Servers';
 String _getExploreLabel() => t.navigation.explore;
 String _getLibrariesLabel() => t.navigation.libraries;
+String _getMusicLabel() => LocaleSettings.currentLocale.languageCode == 'zh' ? '音乐' : 'Music';
 String _getLiveTvLabel() => t.navigation.liveTv;
 String _getIptvLabel() => 'IPTV';
+String _getAggregatorLabel() => LocaleSettings.currentLocale.languageCode == 'zh' ? '聚合源' : 'VOD Hub';
 String _getTvLabel() => t.liveTv.live;
 String _getSearchLabel() => t.common.search;
 String _getDownloadsLabel() => t.navigation.downloads;
@@ -173,6 +190,12 @@ const allNavigationTabs = [
     icon: Symbols.video_library_rounded,
     getLabel: _getLibrariesLabel,
   ),
+  NavigationTab(
+    id: NavigationTabId.music,
+    onlineOnly: false,
+    icon: Symbols.library_music_rounded,
+    getLabel: _getMusicLabel,
+  ),
   NavigationTab(id: NavigationTabId.liveTv, onlineOnly: true, icon: Symbols.live_tv_rounded, getLabel: _getLiveTvLabel),
   NavigationTab(
     id: NavigationTabId.explore,
@@ -181,6 +204,12 @@ const allNavigationTabs = [
     getLabel: _getExploreLabel,
   ),
   NavigationTab(id: NavigationTabId.iptv, onlineOnly: false, icon: Symbols.live_tv_rounded, getLabel: _getIptvLabel),
+  NavigationTab(
+    id: NavigationTabId.aggregator,
+    onlineOnly: false,
+    icon: Symbols.movie_filter_rounded,
+    getLabel: _getAggregatorLabel,
+  ),
   NavigationTab(id: NavigationTabId.search, onlineOnly: true, icon: Symbols.search_rounded, getLabel: _getSearchLabel),
   NavigationTab(
     id: NavigationTabId.downloads,

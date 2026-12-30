@@ -429,8 +429,8 @@ func TestFlutterQuarkSharedIncrementalAcceptance(t *testing.T) {
 	defer func() { _ = store.Close() }()
 
 	ver, err := store.SchemaVersion()
-	if err != nil || ver != 16 {
-		t.Fatalf("expected schema v16 after live reopen, got %d err=%v", ver, err)
+	if err != nil || ver != 17 {
+		t.Fatalf("expected schema v17 after live reopen, got %d err=%v", ver, err)
 	}
 	var keptRev int64
 	var keptKey string

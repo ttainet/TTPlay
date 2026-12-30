@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:cached_network_image_ce/cached_network_image.dart';
@@ -421,12 +422,17 @@ class MediaImageHelper {
     Color? logoToneTarget,
     bool logoToneRemapMixed = true,
   }) {
-    final provider = CachedNetworkImageProvider(
-      imageUrl,
-      cacheKey: _serverArtworkCacheKey(imageUrl),
-      cacheManager: PlexImageCacheManager.instance,
-      headers: const {'User-Agent': 'TTPlay'},
-    );
+    final ImageProvider provider;
+    if (imageUrl.startsWith('file://')) {
+      provider = FileImage(File.fromUri(Uri.parse(imageUrl)));
+    } else {
+      provider = CachedNetworkImageProvider(
+        imageUrl,
+        cacheKey: _serverArtworkCacheKey(imageUrl),
+        cacheManager: PlexImageCacheManager.instance,
+        headers: const {'User-Agent': 'TTPlay'},
+      );
+    }
     final bounded = boundedDecode(provider, memWidth: memWidth, memHeight: memHeight);
     if (logoToneTarget == null) return bounded;
     return ToneMappedLogoImage(bounded, target: logoToneTarget, remapMixed: logoToneRemapMixed);
@@ -458,7 +464,9 @@ class MediaImageHelper {
 
     if (imagePath.contains('/photo/:/transcode') ||
         imagePath.startsWith('http://') ||
-        imagePath.startsWith('https://')) {
+        imagePath.startsWith('https://') ||
+        imagePath.startsWith('file://') ||
+        imagePath.startsWith('localcover:')) {
       return false;
     }
 

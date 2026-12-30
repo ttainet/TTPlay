@@ -73,6 +73,7 @@ import '../../ttplay/ttplay_session_binder.dart';
 import '../auth/device_login_screen.dart';
 
 import '../downloads/downloads_screen.dart';
+import '../aggregator/aggregator_sources_screen.dart';
 import '../iptv/iptv_sources_screen.dart';
 import '../profile/profile_detail_screen.dart';
 
@@ -153,6 +154,7 @@ class _SettingsScreenState extends State<SettingsScreen> with FocusableTab, Moun
   static const _kStorageMounts = 'storage_mounts';
   static const _kMediaBrowserSources = 'media_browser_sources';
   static const _kIptvSources = 'iptv_sources';
+  static const _kAggregatorSources = 'aggregator_sources';
   static const _kScraperSettings = 'scraper_settings';
 
   /// Whether any Plex/Jellyfin/Emby connection is stored. Their settings
@@ -1964,6 +1966,13 @@ class _SettingsScreenState extends State<SettingsScreen> with FocusableTab, Moun
           title: 'IPTV 直播源',
           subtitle: '管理本地 M3U / TXT 直播源和 EPG 节目单',
           destinationBuilder: (_) => const IptvSourcesScreen(),
+        ),
+        SettingNavigationTile(
+          focusNode: _focusTracker.get(_kAggregatorSources),
+          icon: Symbols.movie_filter_rounded,
+          title: '聚合源（点播与多仓）',
+          subtitle: '管理 TVBox 多仓 / 单仓与标准采集点播源（独立于媒体库）',
+          destinationBuilder: (_) => const AggregatorSourcesScreen(),
         ),
       ],
     );

@@ -54,8 +54,11 @@ import 'library_repository.dart' as lib;
 import 'library_scanner.dart';
 import 'library_scrape_runner.dart';
 import 'media_probe.dart';
+import 'music_cover_cache.dart';
+import 'music_scraper.dart';
 import 'scrapers/bangumi_provider.dart';
 import 'scrapers/server_metadata_provider.dart';
+import 'scrapers/server_music_metadata_provider.dart';
 import 'scrapers/tmdb_image_url.dart';
 import 'scrapers/tmdb_provider.dart';
 
@@ -95,6 +98,7 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     required lib.LibraryRepository repository,
     required MountManager mounts,
     this.scrapeRunner,
+    this.musicScraper,
     this.onPostersRestored,
     this.seekDebounceDuration = const Duration(seconds: 3),
   }) : _repo = repository,
@@ -122,6 +126,7 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
   final lib.LibraryRepository _repo;
   final MountManager _mountManager;
   LibraryScrapeRunner? scrapeRunner;
+  MusicScraper? musicScraper;
   final Duration seekDebounceDuration;
   String tmdbImageBase = TmdbProvider.defaultImageBase;
   String offlineStatusLabel = '离线';
@@ -232,6 +237,9 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     lib.LibraryKinds.show => MediaKind.show,
     lib.LibraryKinds.season => MediaKind.season,
     lib.LibraryKinds.episode => MediaKind.episode,
+    lib.LibraryKinds.artist => MediaKind.artist,
+    lib.LibraryKinds.album => MediaKind.album,
+    lib.LibraryKinds.track => MediaKind.track,
     _ => MediaKind.unknown,
   };
 
@@ -261,7 +269,15 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
             }),
       );
     }
-    return [for (final view in views) await _toItem(view, ancestors, withDetails: withDetails)];
+    final musicIds = [
+      for (final view in views)
+        if (view.item.libraryType == lib.LibraryTypes.music && view.item.id > 0) view.item.id,
+    ];
+    final musicExtras = musicIds.isEmpty ? const <int, lib.LibraryMusicExtra>{} : await _repo.getMusicExtrasByIds(musicIds);
+    return [
+      for (final view in views)
+        await _toItem(view, ancestors, musicExtras: musicExtras, withDetails: withDetails),
+    ];
   }
 
   static ({String title, int? year}) _presentRowTitle(LibraryItemRow row) {
@@ -290,6 +306,7 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
   Future<MediaItem> _toItem(
     lib.LibraryItemView view,
     Map<int, LibraryItemRow> ancestors, {
+    Map<int, lib.LibraryMusicExtra> musicExtras = const {},
     bool withDetails = false,
   }) async {
     final row = view.item;
@@ -298,6 +315,8 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     final show = row.showId == null ? null : ancestors[row.showId];
     final isEpisode = row.kind == lib.LibraryKinds.episode;
     final isSeason = row.kind == lib.LibraryKinds.season;
+    final isTrack = row.kind == lib.LibraryKinds.track;
+    final isAlbum = row.kind == lib.LibraryKinds.album;
     final showKey = show?.workKey;
     final parentKey =
         parent?.workKey ??
@@ -312,6 +331,7 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     final presentedRow = _presentRowTitle(row);
     final presentedParent = parent == null ? null : _presentRowTitle(parent);
     final presentedShow = show == null ? null : _presentRowTitle(show);
+    final musicExtra = musicExtras[row.id];
     final work = isEpisode ? show : (row.kind == lib.LibraryKinds.movie ? row : null);
 
     List<String>? genres;
@@ -340,10 +360,14 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
       ];
       directors = [for (final c in credits.where((c) => c.job == 'director')) c.person.name];
       writers = [for (final c in credits.where((c) => c.job == 'writer')) c.person.name];
-      if (row.kind == lib.LibraryKinds.movie || isEpisode) {
+      if (row.kind == lib.LibraryKinds.movie || isEpisode || isTrack) {
         versions = [for (final file in await _orderedVersions(row.id)) _toVersion(file)];
       }
     }
+
+    final trackArtistName = (isTrack && (musicExtra?.trackArtist?.trim().isNotEmpty ?? false))
+        ? musicExtra!.trackArtist!.trim()
+        : null;
 
     return MediaItem.jellyfin(
       id: '${row.id}',
@@ -360,16 +384,18 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
       parentId: parent == null ? null : '${parent.id}',
       parentTitle: presentedParent?.title,
       parentThumbPath: _artworkPathFor(parent, parentKey, 'poster'),
-      parentIndex: isEpisode ? row.seasonNumber : null,
-      index: isEpisode ? row.episodeNumber : (isSeason ? row.seasonNumber : null),
-      grandparentId: isEpisode && show != null ? '${show.id}' : null,
-      grandparentTitle: isEpisode ? presentedShow?.title : null,
-      grandparentThumbPath: isEpisode ? _artworkPathFor(show, showKey, 'poster') : null,
-      grandparentArtPath: isEpisode ? _artworkPathFor(show, showKey, 'backdrop') : null,
+      parentIndex: (isEpisode || isTrack) ? row.seasonNumber : null,
+      index: (isEpisode || isTrack) ? row.episodeNumber : (isSeason ? row.seasonNumber : null),
+      grandparentId: (isEpisode || isTrack) && show != null ? '${show.id}' : null,
+      grandparentTitle: isTrack
+          ? (trackArtistName ?? presentedShow?.title ?? presentedParent?.title)
+          : (isEpisode ? presentedShow?.title : (isAlbum ? presentedParent?.title : null)),
+      grandparentThumbPath: (isEpisode || isTrack) ? _artworkPathFor(show, showKey, 'poster') : null,
+      grandparentArtPath: (isEpisode || isTrack) ? _artworkPathFor(show, showKey, 'backdrop') : null,
       thumbPath: isEpisode
           ? _artworkPathFor(row, rowKey, 'still')
           : (_artworkPathFor(row, rowKey, 'poster') ??
-                (isSeason ? _artworkPathFor(parent, parentKey, 'poster') : null)),
+                ((isSeason || isTrack) ? _artworkPathFor(parent, parentKey, 'poster') : null)),
       artPath: isEpisode
           ? (_artworkPathFor(show, showKey, 'backdrop') ?? _artworkPathFor(parent, parentKey, 'backdrop'))
           : (_artworkPathFor(row, rowKey, 'backdrop') ??
@@ -741,6 +767,9 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     return switch (parent.item.kind) {
       lib.LibraryKinds.show => _toItems(await _repo.episodesOfShow(id)),
       lib.LibraryKinds.season => _toItems(await _repo.children(id)),
+      lib.LibraryKinds.artist => _toItems(await _repo.tracksOfArtist(id)),
+      lib.LibraryKinds.album => _toItems(await _repo.tracksOfAlbum(id)),
+      lib.LibraryKinds.track => _toItems([parent]),
       _ => _toItems([parent]),
     };
   }
@@ -792,7 +821,13 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     Set<String> excludedLibraryIds = const {},
   }) async {
     final hits = await _repo.search(query, limit: limit);
-    return _toItems(hits.where((v) => !excludedLibraryIds.contains(v.item.libraryType)).toList());
+    final musicHits = excludedLibraryIds.contains(lib.LibraryTypes.music)
+        ? const <lib.LibraryItemView>[]
+        : await _repo.searchMusic(query, limit: limit);
+    return _toItems([
+      ...hits.where((v) => !excludedLibraryIds.contains(v.item.libraryType)),
+      ...musicHits,
+    ]);
   }
 
   @override
@@ -1496,6 +1531,10 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
   String thumbnailUrl(String? path, {int? width, int? height, bool cover = true}) {
     final trimmed = path?.trim();
     if (trimmed == null || trimmed.isEmpty) return '';
+    if (MusicCoverCache.isLocalCover(trimmed)) {
+      final filePath = MusicCoverCache.filePathOf(trimmed);
+      return (filePath == null || filePath.isEmpty) ? '' : Uri.file(filePath).toString();
+    }
     if (!trimmed.startsWith('mount:')) {
       final serverBase = metadataServerUrl.trim().replaceAll(RegExp(r'/+$'), '');
       final token = metadataAccessToken?.trim();
@@ -1779,14 +1818,15 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     List<LibraryFileRow> files,
     PlaybackInitializationOptions options,
   ) async {
-    final variants = await _streamVariants(mount, candidate.file);
-    final variant = StreamVariant.pick(variants, options.streamQuality, _mountManager.variantOrder(mount));
+    final isAudio = candidate.file.role == lib.LibraryFileRoles.audio;
+    final variants = isAudio ? const <StreamVariant>[] : await _streamVariants(mount, candidate.file);
+    final variant = isAudio ? null : StreamVariant.pick(variants, options.streamQuality, _mountManager.variantOrder(mount));
     final url =
         (variant == null
                 ? await _mountManager.streamUrl(mount, _entryOf(candidate.file))
                 : await _mountManager.variantUrl(mount, _entryOf(candidate.file), variant))
             .toString();
-    final subtitles = await _externalSubtitles(candidate.file);
+    final subtitles = isAudio ? const <SubtitleTrack>[] : await _externalSubtitles(candidate.file);
 
     return PlaybackInitializationResult(
       availableVersions: [for (final file in files) _toVersion(file)],
@@ -2030,7 +2070,7 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
   }
 
   Future<LibraryFileRow> _probedOnce(LibraryFileRow file) async {
-    if (file.probedAt != null) return file;
+    if (file.probedAt != null || file.role == lib.LibraryFileRoles.audio) return file;
     if (!_mountManager.isMountOnline(file.mountId)) return file;
     try {
       final mount = await _mountOf(file);
@@ -2221,24 +2261,435 @@ class LocalLibraryClient implements MediaServerClient, StreamQualityClient {
     return _toItems([?view]);
   }
 
-  // ─── Music: not part of the local library yet ──────────────────────────
+  // ─── Music library ─────────────────────────────────────────────────────
+
+  static const Duration _lyricsCacheTtl = Duration(days: 30);
 
   @override
-  Future<List<MediaItem>> fetchArtistAlbums(MediaItem artist) async => const [];
+  Future<List<MediaItem>> fetchArtistAlbums(MediaItem artist) async {
+    final id = _id(artist.id);
+    if (id == null) return const [];
+    return _toItems(await _repo.albumsOfArtist(id));
+  }
 
   @override
-  Future<List<ArtistDiscographyGroup>> fetchArtistDiscography(MediaItem artist) async => const [];
+  Future<List<ArtistDiscographyGroup>> fetchArtistDiscography(MediaItem artist) async {
+    final albums = await fetchArtistAlbums(artist);
+    if (albums.isEmpty) return const [];
+    final extras = await _repo.getMusicExtrasByIds([
+      for (final a in albums) ?_id(a.id),
+    ]);
+    return buildArtistDiscographyGroups(albums, (album) {
+      final aid = _id(album.id);
+      final type = aid == null ? null : extras[aid]?.albumType?.toLowerCase();
+      return switch (type) {
+        'single' || 'ep' => DiscographyGroupKind.singlesAndEps,
+        'live' => DiscographyGroupKind.live,
+        'compilation' => DiscographyGroupKind.compilations,
+        _ => DiscographyGroupKind.albums,
+      };
+    });
+  }
 
   @override
-  Future<List<MediaItem>> fetchAlbumTracks(String albumId) async => const [];
+  Future<List<MediaItem>> fetchAlbumTracks(String albumId) async {
+    final id = _id(albumId);
+    if (id == null) return const [];
+    return _toItems(await _repo.tracksOfAlbum(id), withDetails: true);
+  }
 
   @override
-  Future<List<MediaItem>> fetchInstantMix(String itemId, {int limit = 100}) async => const [];
+  Future<List<MediaItem>> fetchInstantMix(String itemId, {int limit = 100}) async {
+    final id = _id(itemId);
+    if (id == null) return const [];
+    final item = (await _repo.getItem(id))?.item;
+    if (item == null) return const [];
+    final pool = <lib.LibraryItemView>[];
+    if (item.kind == lib.LibraryKinds.artist) {
+      pool.addAll(await _repo.tracksOfArtist(item.id));
+    } else if (item.kind == lib.LibraryKinds.album) {
+      pool.addAll(await _repo.tracksOfAlbum(item.id));
+      if (item.parentId != null) {
+        pool.addAll(await _repo.tracksOfArtist(item.parentId!));
+      }
+    } else if (item.kind == lib.LibraryKinds.track && item.showId != null) {
+      pool.addAll(await _repo.tracksOfArtist(item.showId!));
+    }
+    if (pool.length < limit) {
+      pool.addAll(await _repo.queryMusicTracks(limit: limit));
+    }
+    final seen = <int>{};
+    final deduped = <lib.LibraryItemView>[];
+    for (final v in pool) {
+      if (v.item.id == id && item.kind == lib.LibraryKinds.track) continue;
+      if (seen.add(v.item.id)) deduped.add(v);
+    }
+    deduped.shuffle();
+    return _toItems(deduped.take(limit).toList());
+  }
 
   @override
-  Future<Lyrics?> fetchLyrics(MediaItem track) async => null;
+  Future<Lyrics?> fetchLyrics(MediaItem track) async {
+    final id = _id(track.id);
+    if (id == null) return null;
+
+    // 1. Co-located .lrc / .ttml sidecar file in library_files
+    final audioFiles = await _repo.audioFilesOfItem(id);
+    if (audioFiles.isNotEmpty) {
+      final audioFile = audioFiles.first;
+      final lyricFile = await _repo.lyricFileOf(audioFile.id);
+      if (lyricFile != null && _mountManager.isMountOnline(lyricFile.mountId)) {
+        try {
+          final mount = await _mountOf(lyricFile);
+          final driver = _mountManager.driverFor(mount);
+          final builder = BytesBuilder(copy: false);
+          await for (final chunk in driver.openRead(_entryOf(lyricFile))) {
+            builder.add(chunk);
+            if (builder.length > 512 * 1024) break;
+          }
+          final text = utf8.decode(builder.takeBytes(), allowMalformed: true).trim();
+          final parsed = parseLyricsText(text);
+          if (parsed != null) return parsed;
+        } catch (e) {
+          appLogger.d('Sidecar lyric load failed for ${lyricFile.path}: $e');
+        }
+      }
+    }
+
+    // 2. Embedded lyrics or cached online lyrics in library_music_extras
+    final extra = await _repo.getMusicExtra(id);
+    if (extra?.lyricsJson case final raw? when raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final source = decoded['source'] as String?;
+          final lrcText = (decoded['lrc_text'] ?? decoded['text']) as String?;
+          final plainText = decoded['plain_text'] as String?;
+          final cachedAgeOk =
+              source == 'embedded' ||
+              (extra?.lyricsFetchedAt != null &&
+                  DateTime.now().millisecondsSinceEpoch - extra!.lyricsFetchedAt! < _lyricsCacheTtl.inMilliseconds);
+          if (cachedAgeOk) {
+            if (lrcText != null && lrcText.trim().isNotEmpty) {
+              final parsed = parseLyricsText(lrcText);
+              if (parsed != null) return parsed;
+            }
+            if (plainText != null && plainText.trim().isNotEmpty) {
+              return parseLyricsText(plainText);
+            }
+          }
+        }
+      } catch (_) {
+        // Ignore corrupt cache and fall through to online lookup.
+      }
+    }
+
+    // 3. Online LRCLIB proxy via media_library server
+    final baseUrl = metadataServerUrl.trim();
+    if (baseUrl.isEmpty) return null;
+    final artist = (extra?.trackArtist ?? track.grandparentTitle ?? '').trim();
+    if (artist.isEmpty || artist == '未知歌手' || artist == 'Various Artists') return null;
+
+    final provider = ServerMusicMetadataProvider(
+      serverUrl: baseUrl,
+      accessToken: metadataAccessToken,
+    );
+    try {
+      final durationSec = track.durationMs != null ? (track.durationMs! / 1000).round() : null;
+      final res = await provider.getLyrics(
+        artist: artist,
+        title: track.title ?? '',
+        album: track.parentTitle,
+        durationSec: durationSec,
+      );
+      if (!res.found) return null;
+      final chosen = (res.lrcText != null && res.lrcText!.trim().isNotEmpty) ? res.lrcText! : (res.plainText ?? '');
+      final parsed = parseLyricsText(chosen);
+      if (parsed == null) return null;
+      await _repo.setMusicLyricsCache(
+        id,
+        jsonEncode({
+          'source': res.provider ?? 'lrclib',
+          'synced': res.synced,
+          if (res.lrcText != null) 'lrc_text': res.lrcText,
+          if (res.plainText != null) 'plain_text': res.plainText,
+        }),
+        DateTime.now().millisecondsSinceEpoch,
+      );
+      return parsed;
+    } catch (e) {
+      appLogger.d('Online lyrics lookup failed for "${track.title}": $e');
+      return null;
+    } finally {
+      provider.close();
+    }
+  }
+
+  static Lyrics? parseLyricsText(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final tagRe = RegExp(r'\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]');
+    final syncedLines = <LyricLine>[];
+    final plainLines = <LyricLine>[];
+
+    for (final rawLine in trimmed.split(RegExp(r'\r?\n'))) {
+      final matches = tagRe.allMatches(rawLine).toList();
+      if (matches.isEmpty) {
+        final plain = rawLine.trim();
+        if (plain.isNotEmpty && !plain.startsWith('[')) {
+          plainLines.add(LyricLine(text: plain));
+        }
+        continue;
+      }
+      final text = rawLine.replaceAll(tagRe, '').trim();
+      for (final m in matches) {
+        final min = int.parse(m.group(1)!);
+        final sec = int.parse(m.group(2)!);
+        final fracRaw = m.group(3);
+        var msPart = 0;
+        if (fracRaw != null) {
+          msPart = switch (fracRaw.length) {
+            1 => int.parse(fracRaw) * 100,
+            2 => int.parse(fracRaw) * 10,
+            _ => int.parse(fracRaw.substring(0, 3)),
+          };
+        }
+        final startMs = (min * 60 + sec) * 1000 + msPart;
+        syncedLines.add(LyricLine(text: text, startMs: startMs));
+      }
+    }
+
+    if (syncedLines.isNotEmpty) {
+      syncedLines.sort((a, b) => (a.startMs ?? 0).compareTo(b.startMs ?? 0));
+      return Lyrics(synced: true, lines: syncedLines);
+    }
+    if (plainLines.isNotEmpty) {
+      return Lyrics(synced: false, lines: plainLines);
+    }
+    return null;
+  }
+
+  // ─── Music Hub queries (used by MusicScreen) ───────────────────────────
+
+  Future<({
+    List<MediaItem> recentAlbums,
+    List<MediaItem> artists,
+    List<MediaItem> recentTracks,
+    ({int artists, int albums, int tracks}) counts,
+  })> fetchMusicOverview() async {
+    final counts = await _repo.musicCounts();
+    final recentAlbums = await _toItems(await _repo.recentMusicAlbums(limit: 20));
+    final artists = await _toItems(await _repo.queryMusicArtists(limit: 20));
+    final recentTracks = await _toItems(await _repo.recentMusicTracks(limit: 30));
+    return (recentAlbums: recentAlbums, artists: artists, recentTracks: recentTracks, counts: counts);
+  }
+
+  Future<List<MediaItem>> fetchMusicAlbums({
+    String? search,
+    int? year,
+    lib.LibrarySort sort = lib.LibrarySort.title,
+    bool descending = false,
+    int offset = 0,
+    int limit = 200,
+  }) async {
+    return _toItems(
+      await _repo.queryMusicAlbums(
+        search: search,
+        year: year,
+        sort: sort,
+        descending: descending,
+        offset: offset,
+        limit: limit,
+      ),
+    );
+  }
+
+  Future<List<MediaItem>> fetchMusicArtists({String? search, int offset = 0, int limit = 200}) async =>
+      _toItems(await _repo.queryMusicArtists(search: search, offset: offset, limit: limit));
+
+  Future<List<MediaItem>> fetchMusicTracks({
+    String? search,
+    lib.LibrarySort sort = lib.LibrarySort.addedAt,
+    bool descending = true,
+    int offset = 0,
+    int limit = 300,
+  }) async => _toItems(
+    await _repo.queryMusicTracks(
+      search: search,
+      sort: sort,
+      descending: descending,
+      offset: offset,
+      limit: limit,
+    ),
+  );
+
+  Future<List<MediaItem>> fetchMusicPlaylists() async {
+    final lists = await _repo.lists(lib.LibraryListKinds.playlist);
+    final items = <MediaItem>[];
+    for (final list in lists) {
+      final members = await _repo.listItems(list.id);
+      if (members.isEmpty || members.every((m) => m.item.libraryType == lib.LibraryTypes.music)) {
+        items.add(
+          MediaItem.jellyfin(
+            id: '$_collectionPrefix${list.id}',
+            kind: MediaKind.playlist,
+            title: list.title,
+            summary: list.summary,
+            leafCount: members.length,
+            serverId: localServerId,
+            serverName: serverName,
+          ),
+        );
+      }
+    }
+    return items;
+  }
+
+  Future<List<({String mountId, String mountName, String directoryPath, List<MediaItem> tracks})>>
+  fetchMusicFolderGroups() async {
+    if (_mountsById.isEmpty) {
+      _mountsById = {for (final mount in await _mountManager.registry.list()) mount.id: mount};
+    }
+    final files = await _repo.allMusicAudioFiles();
+    if (files.isEmpty) return const [];
+
+    final itemIds = <int>{for (final f in files) if (f.itemId != null) f.itemId!};
+    final trackViews = <int, lib.LibraryItemView>{};
+    for (final id in itemIds) {
+      final view = await _repo.getItem(id);
+      if (view != null) trackViews[id] = view;
+    }
+
+    final grouped = <String, List<MediaItem>>{};
+    final meta = <String, ({String mountId, String mountName, String directoryPath})>{};
+    final mediaByItemId = <int, MediaItem>{
+      for (final item in await _toItems(trackViews.values.toList()))
+        ?_id(item.id): item,
+    };
+
+    for (final file in files) {
+      final dir = StoragePath.parent(file.path);
+      final key = '${file.mountId}::$dir';
+      meta.putIfAbsent(
+        key,
+        () => (
+          mountId: file.mountId,
+          mountName: _mountsById[file.mountId]?.displayName ?? file.mountId,
+          directoryPath: dir,
+        ),
+      );
+      final item = file.itemId == null ? null : mediaByItemId[file.itemId!];
+      if (item != null) {
+        (grouped[key] ??= <MediaItem>[]).add(item);
+      }
+    }
+
+    return [
+      for (final entry in meta.entries)
+        if ((grouped[entry.key]?.isNotEmpty ?? false))
+          (
+            mountId: entry.value.mountId,
+            mountName: entry.value.mountName,
+            directoryPath: entry.value.directoryPath,
+            tracks: grouped[entry.key]!,
+          ),
+    ];
+  }
+
+  Future<List<MusicSearchCandidate>> searchMusicAlbumCandidates(String query, {String? artist}) async {
+    final scraper = musicScraper;
+    if (scraper == null) return const [];
+    return scraper.searchAlbums(query, artist: artist);
+  }
+
+  Future<void> applyManualMusicAlbumMatch(String albumId, MusicSearchCandidate candidate) async {
+    final scraper = musicScraper;
+    final id = _id(albumId);
+    if (scraper == null || id == null) return;
+    final detail = await scraper.fetchAlbumDetail(candidate.source, candidate.id);
+    if (detail == null) return;
+    await scraper.applyManualAlbumMatch(id, detail);
+  }
+
+  Future<
+    ({
+      List<UnmatchedMusicAlbum> albums,
+      List<UnmatchedMusicArtist> artists,
+      int pendingAlbums,
+      int unmatchedAlbums,
+      int unmatchedArtists,
+    })
+  >
+  fetchMusicUnmatchedData() async {
+    final counts = await _repo.musicUnmatchedCounts();
+    final albumViews = await _repo.queryUnmatchedMusicAlbums(limit: 500);
+    final artistViews = await _repo.queryUnmatchedMusicArtists(limit: 300);
+    final summaries = await _repo.musicAlbumTrackSummaries(albumViews.map((v) => v.item.id));
+    final albumItems = await _toItems(albumViews);
+    final artistItems = await _toItems(artistViews);
+
+    final albums = <UnmatchedMusicAlbum>[
+      for (var i = 0; i < albumViews.length; i++)
+        () {
+          final view = albumViews[i];
+          final summary = summaries[view.item.id];
+          final samplePath = summary?.samplePath;
+          return UnmatchedMusicAlbum(
+            album: albumItems[i],
+            isPending: view.item.scrapedAt == null,
+            trackCount: summary?.trackCount ?? 0,
+            directoryPath: samplePath == null ? null : StoragePath.parent(samplePath),
+          );
+        }(),
+    ];
+    final artists = <UnmatchedMusicArtist>[
+      for (var i = 0; i < artistViews.length; i++)
+        UnmatchedMusicArtist(
+          artist: artistItems[i],
+          isPending: artistViews[i].item.scrapedAt == null,
+        ),
+    ];
+
+    return (
+      albums: albums,
+      artists: artists,
+      pendingAlbums: counts.pendingAlbums,
+      unmatchedAlbums: counts.unmatchedAlbums,
+      unmatchedArtists: counts.unmatchedArtists,
+    );
+  }
+
+  Future<void> ignoreUnmatchedMusicItem(String itemId) async {
+    final id = _id(itemId);
+    if (id == null) return;
+    await _repo.ignoreUnmatchedMusicItem(id);
+  }
 
   static const int pageSize = _pageSize;
+}
+
+class UnmatchedMusicAlbum {
+  const UnmatchedMusicAlbum({
+    required this.album,
+    required this.isPending,
+    required this.trackCount,
+    this.directoryPath,
+  });
+
+  final MediaItem album;
+  final bool isPending;
+  final int trackCount;
+  final String? directoryPath;
+}
+
+class UnmatchedMusicArtist {
+  const UnmatchedMusicArtist({
+    required this.artist,
+    required this.isPending,
+  });
+
+  final MediaItem artist;
+  final bool isPending;
 }
 
 /// The local library has no live TV; the capability flag keeps the UI from

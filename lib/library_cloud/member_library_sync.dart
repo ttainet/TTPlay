@@ -12,6 +12,7 @@ import '../library/media_document_schema.dart';
 import '../library/media_name_parser.dart';
 import '../library/member_scan_state_store.dart';
 import '../library/member_source_store.dart';
+import '../library/scrapers/server_music_metadata_provider.dart';
 import '../services/credential_vault.dart';
 import '../storage/drivers/quark_storage_driver.dart';
 import '../storage/mount_manager.dart';
@@ -22,6 +23,7 @@ import 'cloud_api_client.dart';
 import 'cloud_keyring.dart';
 
 part 'member_media_documents.dart';
+part 'member_music_documents.dart';
 
 /// Account sources, credentials, and movie/show documents.
 /// A persisted digest suppresses unchanged uploads, including a retry whose
@@ -201,18 +203,21 @@ class MemberLibrarySync {
               if (m.config[k] != null) k: m.config[k],
           for (final k in [MountKeys.rootFolderId, MountKeys.rootFolderPath, MountKeys.quarkMode])
             if (m.kind == StorageKind.quark && m.config[k] != null) k: m.config[k],
+          if (m.kind == StorageKind.local && m.hasMusicScope) MountKeys.localContentType: MountContentTypes.music,
         };
         await offer('range', range, {'source': source, 'kind': m.kind.id, 'config': config});
       }
       final contribution = m.config['reportedFolderSelection'] as Map?;
       if (m.kind != StorageKind.local && (!restored || contribution != null)) {
         final selection = contribution ?? m.folderSelection;
-        final includes = List<String>.from(selection['includes'] as List);
-        final excludes = List<String>.from(selection['excludes'] as List);
+        final includes = List<String>.from(selection['includes'] as List? ?? const []);
+        final excludes = List<String>.from(selection['excludes'] as List? ?? const []);
+        final musicIncludes = List<String>.from(selection['musicIncludes'] as List? ?? const []);
         await offer('folder', _hash(['folders', range, originDevice]), {
           'range': range,
-          'includes': includes.isEmpty ? ['/'] : (includes..sort()),
+          'includes': includes.isEmpty && musicIncludes.isEmpty ? ['/'] : (includes..sort()),
           'excludes': excludes.isEmpty ? <String>[] : (excludes..sort()),
+          if (musicIncludes.isNotEmpty) 'music_includes': musicIncludes..sort(),
         });
       }
       if (!restored && m.hasSyncableCredentials && !editedCredentials.contains(range)) {
@@ -272,6 +277,7 @@ class MemberLibrarySync {
     await _syncDocuments();
     await _projectMediaLinks();
     await _syncScanStates(reconcileConfig: refreshConfig);
+    await _syncMusicDocuments(reconcileConfig: refreshConfig);
   }
 
   Future<void> _pullConfig() async {
@@ -594,10 +600,13 @@ class MemberLibrarySync {
           }
         }
         final folders = byType['folder']?.values.where((f) => f['range'] == e.key).toList() ?? [];
-        final includes = {for (final f in folders) ...(f['includes'] as List).cast<String>()};
+        final includes = {for (final f in folders) ...((f['includes'] as List?) ?? const []).cast<String>()};
+        final musicIncludes = {
+          for (final f in folders) ...((f['music_includes'] as List?) ?? const []).cast<String>(),
+        };
         final excludes = folders.isEmpty
             ? <String>{}
-            : folders.map((f) => (f['excludes'] as List).cast<String>().toSet()).reduce((a, b) => a.intersection(b));
+            : folders.map((f) => ((f['excludes'] as List?) ?? const []).cast<String>().toSet()).reduce((a, b) => a.intersection(b));
         final config = <String, Object?>{
           'accountSourceKey': range['source'],
           'reportedFolderSelection': ?existing?.config['reportedFolderSelection'],
@@ -609,6 +618,7 @@ class MemberLibrarySync {
             MountKeys.autoIncrementalScan: existing!.config[MountKeys.autoIncrementalScan],
           ...Map<String, dynamic>.from(range['config'] as Map),
           if (includes.isNotEmpty && !includes.contains('/')) MountKeys.includePaths: includes.toList()..sort(),
+          if (musicIncludes.isNotEmpty) MountKeys.musicIncludePaths: musicIncludes.toList()..sort(),
           if (excludes.isNotEmpty) MountKeys.excludePaths: excludes.toList()..sort(),
           ...?(credential?['config'] as Map?)?.cast<String, Object?>(),
         };
@@ -619,12 +629,14 @@ class MemberLibrarySync {
             config: {
               for (final entry in original.config.entries)
                 if (entry.key != MountKeys.includePaths &&
+                    entry.key != MountKeys.musicIncludePaths &&
                     entry.key != MountKeys.excludePaths &&
                     entry.key != 'reportedFolderSelection')
                   entry.key: entry.value,
               'reportedDisplayName': original.config['reportedDisplayName'] ?? original.displayName,
               'reportedFolderSelection': original.config['reportedFolderSelection'] ?? original.folderSelection,
               MountKeys.includePaths: ?config[MountKeys.includePaths],
+              MountKeys.musicIncludePaths: ?config[MountKeys.musicIncludePaths],
               MountKeys.excludePaths: ?config[MountKeys.excludePaths],
             },
           );

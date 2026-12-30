@@ -27,6 +27,12 @@ const (
 	DefaultDanmuSearchCacheHours      = 6
 	DefaultDanmuCommentCacheHours     = 168
 	DefaultDanmuMaxComments           = 0
+	DefaultMusicItunesAPIBase         = "https://itunes.apple.com"
+	DefaultMusicDeezerAPIBase         = "https://api.deezer.com"
+	DefaultMusicBrainzAPIBase         = "https://musicbrainz.org/ws/2"
+	DefaultMusicLrclibAPIBase         = "https://lrclib.net/api"
+	DefaultMusicAudioDBAPIBase        = "https://www.theaudiodb.com/api/v1/json"
+	DefaultMusicLastfmAPIBase         = "https://ws.audioscrobbler.com/2.0"
 	DefaultScraperLang                = "zh-CN"
 	DefaultWatchedThreshold           = 0.9
 	DefaultAccentTheme                = "glacier"
@@ -262,6 +268,8 @@ func (s *Store) buildServerSettings() ServerSettings {
 	subdlKey := s.getSecretSetting("subdl_api_key_enc", "")
 	openSubtitlesKey := s.getSecretSetting("opensubtitles_api_key_enc", "")
 	danmuToken := s.getSecretSetting("danmu_token_enc", "")
+	musicAudioDBKey := s.getSecretSetting("music_audiodb_api_key_enc", "")
+	musicLastfmKey := s.getSecretSetting("music_lastfm_api_key_enc", "")
 
 	threshold := DefaultWatchedThreshold
 	if raw := strings.TrimSpace(s.GetSetting("watched_threshold", "")); raw != "" {
@@ -327,7 +335,7 @@ func (s *Store) buildServerSettings() ServerSettings {
 
 	danmuCommentCacheHours := DefaultDanmuCommentCacheHours
 	if raw := strings.TrimSpace(s.GetSetting("danmu_comment_cache_hours", "")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v >= 0 && v <= 720 {
+		if v, err := strconv.Atoi(raw); err == nil && v >= -1 && v <= 720 {
 			danmuCommentCacheHours = v
 		}
 	}
@@ -396,6 +404,25 @@ func (s *Store) buildServerSettings() ServerSettings {
 		DanmuSearchCacheHours:      danmuSearchCacheHours,
 		DanmuCommentCacheHours:     danmuCommentCacheHours,
 		DanmuMaxComments:           danmuMaxComments,
+		MusicItunesEnabled:         s.GetSettingBool("music_itunes_enabled", true),
+		MusicItunesAPIBase:         NormalizeBaseURL(s.GetSetting("music_itunes_api_base", DefaultMusicItunesAPIBase), DefaultMusicItunesAPIBase),
+		MusicDeezerEnabled:         s.GetSettingBool("music_deezer_enabled", true),
+		MusicDeezerAPIBase:         NormalizeBaseURL(s.GetSetting("music_deezer_api_base", DefaultMusicDeezerAPIBase), DefaultMusicDeezerAPIBase),
+		MusicBrainzEnabled:         s.GetSettingBool("music_musicbrainz_enabled", true),
+		MusicBrainzAPIBase:         NormalizeBaseURL(s.GetSetting("music_musicbrainz_api_base", DefaultMusicBrainzAPIBase), DefaultMusicBrainzAPIBase),
+		MusicLrclibEnabled:         s.GetSettingBool("music_lrclib_enabled", true),
+		MusicLrclibAPIBase:         NormalizeBaseURL(s.GetSetting("music_lrclib_api_base", DefaultMusicLrclibAPIBase), DefaultMusicLrclibAPIBase),
+		MusicAudioDBEnabled:        s.GetSettingBool("music_audiodb_enabled", false),
+		MusicAudioDBAPIBase:        NormalizeBaseURL(s.GetSetting("music_audiodb_api_base", DefaultMusicAudioDBAPIBase), DefaultMusicAudioDBAPIBase),
+		MusicAudioDBAPIKeySet:      musicAudioDBKey != "",
+		MusicAudioDBAPIKeyMasked:   MaskSecret(musicAudioDBKey),
+		MusicAudioDBAPIKey:         musicAudioDBKey,
+		MusicLastfmEnabled:         s.GetSettingBool("music_lastfm_enabled", false),
+		MusicLastfmAPIBase:         NormalizeBaseURL(s.GetSetting("music_lastfm_api_base", DefaultMusicLastfmAPIBase), DefaultMusicLastfmAPIBase),
+		MusicLastfmAPIKeySet:       musicLastfmKey != "",
+		MusicLastfmAPIKeyMasked:    MaskSecret(musicLastfmKey),
+		MusicLastfmAPIKey:          musicLastfmKey,
+		MusicCustomAPIBase:         NormalizeBaseURL(s.GetSetting("music_custom_api_base", ""), ""),
 		AllowPublicMetadata:        s.GetSettingBool("allow_public_metadata", true),
 		AllowFallbackMetadata:      s.GetSettingBool("allow_fallback_metadata", true),
 		CustomRecognitionWords:     s.GetSetting("custom_recognition_words", ""),
@@ -602,8 +629,8 @@ func (s *Store) UpdateServerSettings(req ServerSettingsUpdate) (ServerSettings, 
 		}
 	}
 	if req.DanmuCommentCacheHours != nil {
-		if *req.DanmuCommentCacheHours < 0 || *req.DanmuCommentCacheHours > 720 {
-			return ServerSettings{}, fmt.Errorf("%w: danmu_comment_cache_hours must be between 0 and 720", ErrInvalidInput)
+		if *req.DanmuCommentCacheHours < -1 || *req.DanmuCommentCacheHours > 720 {
+			return ServerSettings{}, fmt.Errorf("%w: danmu_comment_cache_hours must be between -1 and 720", ErrInvalidInput)
 		}
 		if err := s.SetSetting("danmu_comment_cache_hours", strconv.Itoa(*req.DanmuCommentCacheHours)); err != nil {
 			return ServerSettings{}, err
@@ -615,6 +642,88 @@ func (s *Store) UpdateServerSettings(req ServerSettingsUpdate) (ServerSettings, 
 		}
 		if err := s.SetSetting("danmu_max_comments", strconv.Itoa(*req.DanmuMaxComments)); err != nil {
 			return ServerSettings{}, err
+		}
+	}
+	if req.MusicItunesEnabled != nil {
+		if err := s.SetSettingBool("music_itunes_enabled", *req.MusicItunesEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicItunesAPIBase != nil {
+		if err := s.SetSetting("music_itunes_api_base", NormalizeBaseURL(*req.MusicItunesAPIBase, DefaultMusicItunesAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicDeezerEnabled != nil {
+		if err := s.SetSettingBool("music_deezer_enabled", *req.MusicDeezerEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicDeezerAPIBase != nil {
+		if err := s.SetSetting("music_deezer_api_base", NormalizeBaseURL(*req.MusicDeezerAPIBase, DefaultMusicDeezerAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicBrainzEnabled != nil {
+		if err := s.SetSettingBool("music_musicbrainz_enabled", *req.MusicBrainzEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicBrainzAPIBase != nil {
+		if err := s.SetSetting("music_musicbrainz_api_base", NormalizeBaseURL(*req.MusicBrainzAPIBase, DefaultMusicBrainzAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicLrclibEnabled != nil {
+		if err := s.SetSettingBool("music_lrclib_enabled", *req.MusicLrclibEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicLrclibAPIBase != nil {
+		if err := s.SetSetting("music_lrclib_api_base", NormalizeBaseURL(*req.MusicLrclibAPIBase, DefaultMusicLrclibAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicAudioDBEnabled != nil {
+		if err := s.SetSettingBool("music_audiodb_enabled", *req.MusicAudioDBEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicAudioDBAPIBase != nil {
+		if err := s.SetSetting("music_audiodb_api_base", NormalizeBaseURL(*req.MusicAudioDBAPIBase, DefaultMusicAudioDBAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if err := s.setSecretSetting("music_audiodb_api_key_enc", "", req.MusicAudioDBAPIKey, req.ClearMusicAudioDBAPIKey); err != nil {
+		return ServerSettings{}, err
+	}
+	if req.MusicLastfmEnabled != nil {
+		if err := s.SetSettingBool("music_lastfm_enabled", *req.MusicLastfmEnabled); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if req.MusicLastfmAPIBase != nil {
+		if err := s.SetSetting("music_lastfm_api_base", NormalizeBaseURL(*req.MusicLastfmAPIBase, DefaultMusicLastfmAPIBase)); err != nil {
+			return ServerSettings{}, err
+		}
+	}
+	if err := s.setSecretSetting("music_lastfm_api_key_enc", "", req.MusicLastfmAPIKey, req.ClearMusicLastfmAPIKey); err != nil {
+		return ServerSettings{}, err
+	}
+	if req.MusicCustomAPIBase != nil {
+		raw := strings.TrimSpace(*req.MusicCustomAPIBase)
+		if raw == "" {
+			if err := s.SetSetting("music_custom_api_base", ""); err != nil {
+				return ServerSettings{}, err
+			}
+		} else {
+			normalized := NormalizeBaseURL(raw, "")
+			if normalized == "" {
+				return ServerSettings{}, fmt.Errorf("%w: invalid music_custom_api_base", ErrInvalidInput)
+			}
+			if err := s.SetSetting("music_custom_api_base", normalized); err != nil {
+				return ServerSettings{}, err
+			}
 		}
 	}
 	if req.AllowPublicMetadata != nil {

@@ -34,6 +34,7 @@ import '../../widgets/focusable_tab_chip.dart';
 import '../../widgets/system_bottom_inset.dart';
 import '../libraries/state_messages.dart';
 import '../ttplay_admin/ttplay_admin_guard.dart';
+import '../aggregator/aggregator_screen.dart';
 import 'iptv_sources_screen.dart';
 
 /// Dedicated IPTV screen displaying grouped live channels, favorites, search, multi-line picker, and EPG info.
@@ -428,6 +429,13 @@ class _IptvScreenState extends State<IptvScreen> with FocusableTab, ManualRefres
                             enabled: !isRefreshing,
                           ),
                         AppMenuItem(value: _openManageSources, icon: Symbols.tune_rounded, label: '管理直播源'),
+                        AppMenuItem(
+                          value: () => Navigator.of(
+                            context,
+                          ).push(MaterialPageRoute<void>(builder: (_) => const AggregatorScreen())),
+                          icon: Symbols.movie_filter_rounded,
+                          label: '聚合源（点播）',
+                        ),
                         if (hasLiveTv)
                           AppMenuItem(
                             value: () => Navigator.of(
